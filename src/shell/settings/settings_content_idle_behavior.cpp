@@ -109,6 +109,43 @@ namespace settings {
         )
     );
 
+    Flex* lockedTimeoutBlockRaw = nullptr;
+    auto lockedTimeoutBlock = ui::column(
+        {.out = &lockedTimeoutBlockRaw,
+         .align = FlexAlign::Stretch,
+         .gap = Style::spaceXs * scale,
+         .visible = showLockedTimeout},
+        makeLabel(
+            i18n::tr("settings.idle.behavior.locked-timeout-label"), Style::fontSizeCaption * scale,
+            colorSpecFromRole(ColorRole::OnSurfaceVariant), FontWeight::Normal
+        )
+    );
+    Input* lockedTimeoutPtr = nullptr;
+    auto lockedTimeoutIn = ui::input({
+        .out = &lockedTimeoutPtr,
+        .value = StringUtils::formatDotDecimal(row.lockedTimeoutSeconds),
+        .placeholder = "0",
+        .fontSize = Style::fontSizeBody * scale,
+        .controlHeight = Style::controlHeight * scale,
+        .horizontalPadding = Style::spaceSm * scale,
+    });
+    const auto commitLockedTimeout = [&row, persist, lockedTimeoutPtr] {
+      const auto parsed = parseDoubleInput(lockedTimeoutPtr->value());
+      constexpr double kMaxIdleTimeoutSeconds = static_cast<double>(std::numeric_limits<std::uint32_t>::max()) / 1000.0;
+      if (!parsed.has_value() || *parsed < 0.0 || *parsed > kMaxIdleTimeoutSeconds) {
+        lockedTimeoutPtr->setInvalid(true);
+        return;
+      }
+      row.lockedTimeoutSeconds = *parsed;
+      lockedTimeoutPtr->setInvalid(false);
+      lockedTimeoutPtr->setValue(StringUtils::formatDotDecimal(row.lockedTimeoutSeconds));
+      persist();
+    };
+    lockedTimeoutIn->setOnChange([lockedTimeoutPtr](const std::string& /*t*/) { lockedTimeoutPtr->setInvalid(false); });
+    lockedTimeoutIn->setOnSubmit([commitLockedTimeout](const std::string& /*text*/) { commitLockedTimeout(); });
+    lockedTimeoutIn->setOnFocusLoss(commitLockedTimeout);
+    lockedTimeoutBlock->addChild(std::move(lockedTimeoutIn));
+
     auto kindBlock = ui::column(
         {.align = FlexAlign::Stretch, .gap = Style::spaceXs * scale},
         makeLabel(
@@ -125,8 +162,8 @@ namespace settings {
         .controlHeight = Style::controlHeight * scale,
         .glyphSize = Style::fontSizeBody * scale,
         .onSelectionChanged =
-            [&row, persist, idleActionOptions, customCommandsRaw,
-             nameBlockRaw](std::size_t index, std::string_view /*label*/) {
+            [&row, persist, idleActionOptions, customCommandsRaw, nameBlockRaw,
+             lockedTimeoutBlockRaw](std::size_t index, std::string_view /*label*/) {
               if (index < idleActionOptions.size()) {
                 row.action = idleActionOptions[index].value;
                 if (row.action != "command") {
@@ -140,6 +177,7 @@ namespace settings {
               normalizeIdleBehaviorAction(n);
               customCommandsRaw->setVisible(n.action == "command");
               nameBlockRaw->setVisible(n.action == "command");
+              lockedTimeoutBlockRaw->setVisible(n.action == "screen_off");
               persist();
             },
         .configure = [](Select& select) { select.setFillWidth(true); },
@@ -207,45 +245,7 @@ namespace settings {
     timeoutBlock->addChild(std::move(timeoutIn));
     body->addChild(std::move(timeoutBlock));
 
-    if (showLockedTimeout) {
-      auto lockedTimeoutBlock = ui::column(
-          {.align = FlexAlign::Stretch, .gap = Style::spaceXs * scale},
-          makeLabel(
-              i18n::tr("settings.idle.behavior.locked-timeout-label"), Style::fontSizeCaption * scale,
-              colorSpecFromRole(ColorRole::OnSurfaceVariant), FontWeight::Normal
-          )
-      );
-      Input* lockedTimeoutPtr = nullptr;
-      auto lockedTimeoutIn = ui::input({
-          .out = &lockedTimeoutPtr,
-          .value = StringUtils::formatDotDecimal(row.lockedTimeoutSeconds),
-          .placeholder = "0",
-          .fontSize = Style::fontSizeBody * scale,
-          .controlHeight = Style::controlHeight * scale,
-          .horizontalPadding = Style::spaceSm * scale,
-      });
-      const auto commitLockedTimeout = [&row, persist, lockedTimeoutPtr] {
-        const auto parsed = parseDoubleInput(lockedTimeoutPtr->value());
-        constexpr double kMaxIdleTimeoutSeconds =
-            static_cast<double>(std::numeric_limits<std::uint32_t>::max()) / 1000.0;
-        if (!parsed.has_value() || *parsed < 0.0 || *parsed > kMaxIdleTimeoutSeconds) {
-          lockedTimeoutPtr->setInvalid(true);
-          return;
-        }
-        row.lockedTimeoutSeconds = *parsed;
-        lockedTimeoutPtr->setInvalid(false);
-        lockedTimeoutPtr->setValue(StringUtils::formatDotDecimal(row.lockedTimeoutSeconds));
-        persist();
-      };
-      lockedTimeoutIn->setOnChange([lockedTimeoutPtr](const std::string& /*t*/) {
-        lockedTimeoutPtr->setInvalid(false);
-      });
-      lockedTimeoutIn->setOnSubmit([commitLockedTimeout](const std::string& /*text*/) { commitLockedTimeout(); });
-      lockedTimeoutIn->setOnFocusLoss(commitLockedTimeout);
-      lockedTimeoutBlock->addChild(std::move(lockedTimeoutIn));
-      body->addChild(std::move(lockedTimeoutBlock));
-    }
-
+    body->addChild(std::move(lockedTimeoutBlock));
     body->addChild(std::move(customCommandsGrp));
     body->addChild(std::move(resumeCommandGrp));
 
@@ -264,10 +264,13 @@ namespace settings {
             .paddingH = Style::spaceMd * scale,
             .radius = Style::scaledRadiusMd(scale),
             .flexGrow = 1.0F,
-            .onClick = [commitName, commitTimeout, applyHostedEditor = ctx.afterIdleBehaviorApply,
-                        closeHostedEditor = ctx.closeHostedEditor] {
+            .onClick = [commitName, commitTimeout, commitLockedTimeout, lockedTimeoutBlockRaw,
+                        applyHostedEditor = ctx.afterIdleBehaviorApply, closeHostedEditor = ctx.closeHostedEditor] {
               commitName();
               commitTimeout();
+              if (lockedTimeoutBlockRaw->visible()) {
+                commitLockedTimeout();
+              }
               if (applyHostedEditor) {
                 applyHostedEditor();
               }

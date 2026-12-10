@@ -790,26 +790,42 @@ void Application::initNotificationAndOsd() {
         (void)behaviorName;
         (void)willLockSession;
         const std::uint64_t generation = ++m_idleGraceOverlayGeneration;
-        // Snapshot before the overlay fades in. A lock behavior can join an
-        // already-active grace period after this callback has run.
-        if (m_configService.isLockScreenEnabled()) {
+        if (m_lockScreen.isActive()) {
+          m_idleGraceOverlay.hide();
+        } else if (m_configService.isLockScreenEnabled()) {
+          // Snapshot before the overlay fades in. A lock behavior can join an
+          // already-active grace period after this callback has run.
           m_lockScreen.primeDesktopCaptures();
         }
         DeferredCall::callLater([this, generation, fadeIn, done = std::move(onFadeComplete)] mutable {
           if (generation != m_idleGraceOverlayGeneration) {
             return;
           }
-          m_idleGraceOverlay.show(fadeIn, std::move(done));
+          if (m_lockScreen.isActive()) {
+            m_idleGraceOverlay.hide();
+            m_lockScreen.beginIdleFade(fadeIn, std::move(done));
+          } else {
+            m_idleGraceOverlay.show(fadeIn, std::move(done));
+          }
         });
       },
-      [this](bool userCancelled, bool willLockSession) {
+      [this](const IdleManager::GraceEndInfo& info) {
         ++m_idleGraceOverlayGeneration;
         // Keep the overlay only when handing off to Noctalia's lock screen (avoids a flash).
         // External lockers never take ownership; deferred hide also races with suspend.
-        const bool handoffToLockScreen = !userCancelled && willLockSession && m_configService.isLockScreenEnabled();
+        const bool handoffToLockScreen =
+            !info.userCancelled && info.willLockSession && m_configService.isLockScreenEnabled();
         if (!handoffToLockScreen) {
           m_idleGraceOverlay.hide();
           m_lockScreen.clearPrimedDesktopCaptures();
+        }
+        // Keep the lock-screen fade opaque while handing off to display power-off or suspend
+        // so the lock screen does not flash bright for a frame before displays sleep.
+        const bool holdLockFade = !info.userCancelled && info.willPowerOffOutputs && m_lockScreen.isActive();
+        if (holdLockFade) {
+          m_lockScreen.holdIdleFade();
+        } else {
+          m_lockScreen.clearIdleFade();
         }
       }
   );

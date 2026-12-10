@@ -15,6 +15,7 @@
 #include "wayland/surface.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -76,6 +77,9 @@ public:
   void setBackgroundStyle(float blurIntensity, float tintIntensity, const ColorSpec& tintColor);
   void setBlackout(bool blackout);
   bool isBlackout() const noexcept { return m_blackout; }
+  void startIdleFade(std::chrono::milliseconds fadeIn, std::function<void()> onComplete);
+  void holdIdleFadeOpaque();
+  void clearIdleFade();
   void setOnLogin(std::function<void()> onLogin);
   void setOnCycleLayout(std::function<void()> onCycleLayout);
   void setOnPasswordChanged(std::function<void(const std::string&)> onPasswordChanged);
@@ -136,6 +140,9 @@ private:
   void layoutTransitionCover();
   void syncTransitionCover();
   void cancelTransitionAnimation();
+  void layoutIdleFadeOverlay();
+  void cancelIdleFadeAnimation();
+  void beginIdleFadeAnimation(std::chrono::milliseconds fadeIn);
   void beginEnterAnimation();
   void notifyTransitionStateChanged();
   void invalidateSleepFrame();
@@ -165,6 +172,7 @@ private:
   Node* m_backgroundLayer = nullptr;
   Node* m_widgetLayer = nullptr;
   LockscreenTransitionCover* m_transitionCover = nullptr;
+  Box* m_idleFadeOverlay = nullptr;
   WallpaperNode* m_wallpaper = nullptr;
   Box* m_tintOverlay = nullptr;
   Box* m_backdrop = nullptr;
@@ -210,6 +218,9 @@ private:
   LockscreenTransitionParams m_transitionParams;
   TransitionPhase m_transitionPhase = TransitionPhase::Disabled;
   AnimationManager::Id m_transitionAnimation = 0;
+  AnimationManager::Id m_idleFadeAnimation = 0;
+  std::optional<std::chrono::milliseconds> m_pendingIdleFade;
+  std::function<void()> m_onIdleFadeComplete;
   float m_transitionProgress = 1.0F;
   float m_transitionDurationMs = 500.0F;
   float m_blurIntensity = 0.5F;

@@ -765,6 +765,9 @@ bool Application::setOutputPower(bool on) {
     if (ready && !success) {
       kLog.warn("failed to turn outputs off after preparing the lock frame");
     }
+    if (!success) {
+      m_lockScreen.clearIdleFade();
+    }
     m_compositorPlatform.setOutputPowerOffPending(false);
     *result = success;
   });
@@ -786,13 +789,21 @@ bool Application::runIdleAction(const IdleActionRequest& action) {
     return setOutputPower(false);
   case IdleActionKind::ScreenOn:
     return setOutputPower(true);
-  case IdleActionKind::Suspend:
-    return m_sessionActionRunner.requestSuspendDetached();
-  case IdleActionKind::LockAndSuspend:
-    if (!m_configService.isLockScreenEnabled()) {
-      return m_sessionActionRunner.requestSuspendDetached();
+  case IdleActionKind::Suspend: {
+    const bool ok = m_sessionActionRunner.requestSuspendDetached();
+    if (!ok) {
+      m_lockScreen.clearIdleFade();
     }
-    return m_sessionActionRunner.lockThenSuspendDetached();
+    return ok;
+  }
+  case IdleActionKind::LockAndSuspend: {
+    const bool ok = m_configService.isLockScreenEnabled() ? m_sessionActionRunner.lockThenSuspendDetached()
+                                                          : m_sessionActionRunner.requestSuspendDetached();
+    if (!ok) {
+      m_lockScreen.clearIdleFade();
+    }
+    return ok;
+  }
   }
   return false;
 }

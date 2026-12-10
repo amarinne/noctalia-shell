@@ -264,6 +264,7 @@ void LockScreen::unlock() {
   m_lockDeferred = false;
   cancelPendingAfterLocked();
   cancelOutputPowerOff();
+  clearIdleFade();
   if (!isActive()) {
     m_transitionSuppressed = false;
     invalidateDesktopCaptures();
@@ -486,6 +487,14 @@ void LockScreen::onPointerEvent(const PointerEvent& event) {
     m_pointerSurface = event.surface;
   }
 
+  if (event.type == PointerEvent::Type::Motion
+      || event.type == PointerEvent::Type::Button
+      || event.type == PointerEvent::Type::Axis) {
+    if (m_idleFadeHeld) {
+      clearIdleFade();
+    }
+  }
+
   if (event.type == PointerEvent::Type::Motion && isInGracePeriod()) {
     const double dx = event.sx - m_pointerEnterX;
     const double dy = event.sy - m_pointerEnterY;
@@ -520,6 +529,10 @@ void LockScreen::onKeyboardEvent(const KeyboardEvent& event) {
   }
   if (!event.pressed) {
     return;
+  }
+
+  if (m_idleFadeHeld) {
+    clearIdleFade();
   }
 
   if (isInGracePeriod()) {
@@ -602,7 +615,96 @@ bool LockScreen::tryActionShortcut(std::uint32_t sym, std::uint32_t modifiers) {
   return true;
 }
 
-void LockScreen::markOutputsWoke() { m_wokeAtMillis = bootTimeMillis(); }
+void LockScreen::markOutputsWoke() {
+  m_wokeAtMillis = bootTimeMillis();
+  clearIdleFade();
+}
+
+void LockScreen::beginIdleFade(std::chrono::milliseconds fadeIn, std::function<void()> onFadeComplete) {
+  ++m_idleFadeGeneration;
+  m_idleFadeTarget = 0;
+  m_idleFadeCompletions = 0;
+  m_idleFadeHeld = false;
+  m_onIdleFadeComplete = {};
+
+  if (!isActive() || m_unlocking) {
+    if (onFadeComplete) {
+      DeferredCall::callLater(std::move(onFadeComplete));
+    }
+    return;
+  }
+
+  std::uint32_t targets = 0;
+  for (const auto& instance : m_instances) {
+    if (instance.surface != nullptr) {
+      ++targets;
+    }
+  }
+  if (targets == 0) {
+    if (onFadeComplete) {
+      DeferredCall::callLater(std::move(onFadeComplete));
+    }
+    return;
+  }
+
+  m_onIdleFadeComplete = std::move(onFadeComplete);
+  m_idleFadeTarget = targets;
+  const std::uint64_t generation = m_idleFadeGeneration;
+  const std::weak_ptr<void> guard = m_aliveGuard;
+  for (auto& instance : m_instances) {
+    if (instance.surface == nullptr) {
+      continue;
+    }
+    instance.surface->startIdleFade(fadeIn, [this, guard, generation] {
+      if (guard.expired()) {
+        return;
+      }
+      onIdleFadeSurfaceComplete(generation);
+    });
+  }
+}
+
+void LockScreen::onIdleFadeSurfaceComplete(std::uint64_t generation) {
+  if (generation != m_idleFadeGeneration || m_idleFadeTarget == 0) {
+    return;
+  }
+  ++m_idleFadeCompletions;
+  if (m_idleFadeCompletions < m_idleFadeTarget) {
+    return;
+  }
+  m_idleFadeTarget = 0;
+  m_idleFadeCompletions = 0;
+  auto cb = std::exchange(m_onIdleFadeComplete, {});
+  if (cb) {
+    cb();
+  }
+}
+
+void LockScreen::holdIdleFade() {
+  ++m_idleFadeGeneration;
+  m_idleFadeTarget = 0;
+  m_idleFadeCompletions = 0;
+  m_onIdleFadeComplete = {};
+  m_idleFadeHeld = true;
+  for (auto& instance : m_instances) {
+    if (instance.surface != nullptr) {
+      instance.surface->holdIdleFadeOpaque();
+    }
+  }
+}
+
+void LockScreen::clearIdleFade() {
+  ++m_idleFadeGeneration;
+  m_idleFadeTarget = 0;
+  m_idleFadeCompletions = 0;
+  m_onIdleFadeComplete = {};
+  m_idleFadeHeld = false;
+  for (auto& instance : m_instances) {
+    if (instance.surface != nullptr) {
+      instance.surface->clearIdleFade();
+    }
+  }
+}
 
 bool LockScreen::isActive() const noexcept { return m_lockPending || m_locked; }
 
@@ -908,6 +1010,7 @@ void LockScreen::handleFinished(void* data, ext_session_lock_v1* /*lock*/) {
   self->resetGracePeriod();
   self->cancelPendingAfterLocked();
   self->cancelOutputPowerOff();
+  self->clearIdleFade();
   self->m_unlockTransitionTimer.stop();
   self->m_unlocking = false;
   self->m_unlockFinishQueued = false;
@@ -1330,6 +1433,9 @@ void LockScreen::createInstance(const WaylandOutput& output) {
   applyIndicatorsToSurface(*surface);
 
   surface->setBlackout(!isInteractiveOutput(output));
+  if (m_idleFadeHeld) {
+    surface->holdIdleFadeOpaque();
+  }
 
   if (!surface->initialize(m_lock, output.output, output.scale)) {
     kLog.warn("failed to create lock surface for output {}", output.name);
@@ -1357,6 +1463,7 @@ void LockScreen::notifyLockAborted() {
 void LockScreen::resetLockState() {
   cancelPendingAfterLocked();
   cancelOutputPowerOff();
+  clearIdleFade();
   m_unlockTransitionTimer.stop();
   m_lockDeferred = false;
   m_lockStarting = false;

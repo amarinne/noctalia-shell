@@ -364,7 +364,13 @@ void IdleManager::cancelActiveGrace(bool userCancelled) {
   m_graceFallbackTimer.stop();
   ++m_graceGeneration;
   if (m_onGraceEnd) {
-    m_onGraceEnd(userCancelled, willLockSession);
+    m_onGraceEnd(
+        GraceEndInfo{
+            .userCancelled = userCancelled,
+            .willLockSession = willLockSession,
+            .willPowerOffOutputs = false,
+        }
+    );
   }
 }
 
@@ -379,6 +385,7 @@ void IdleManager::graceFadeComplete() {
   // End grace (and tear down the overlay) before idle actions. Suspend can freeze the process
   // before a deferred hide runs, leaving the opaque layer surface stuck after resume.
   bool willDispatchLockAction = false;
+  bool willPowerOffOutputs = false;
   for (auto* behavior : behaviors) {
     if (behavior == nullptr || behavior->phase != BehaviorPhase::Fading) {
       continue;
@@ -387,10 +394,21 @@ void IdleManager::graceFadeComplete() {
     if (idleKind == IdleActionKind::Lock || idleKind == IdleActionKind::LockAndSuspend) {
       willDispatchLockAction = true;
     }
+    if (idleKind == IdleActionKind::ScreenOff
+        || idleKind == IdleActionKind::Suspend
+        || idleKind == IdleActionKind::LockAndSuspend) {
+      willPowerOffOutputs = true;
+    }
   }
   m_activeGraceWillLock = false;
   if (m_onGraceEnd) {
-    m_onGraceEnd(false, willDispatchLockAction);
+    m_onGraceEnd(
+        GraceEndInfo{
+            .userCancelled = false,
+            .willLockSession = willDispatchLockAction,
+            .willPowerOffOutputs = willPowerOffOutputs,
+        }
+    );
   }
 
   for (auto* behavior : behaviors) {

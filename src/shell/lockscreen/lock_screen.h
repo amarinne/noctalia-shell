@@ -5,6 +5,7 @@
 #include "core/timer_manager.h"
 #include "shell/render/lockscreen_transition_types.h"
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -87,6 +88,12 @@ public:
   void onOutputPowerChanged();
   /// Outputs were powered back on; keys right after this are wake keys.
   void markOutputsWoke();
+  /// Fade active lock surfaces to black for an idle pre-action grace period.
+  void beginIdleFade(std::chrono::milliseconds fadeIn, std::function<void()> onFadeComplete);
+  /// Keep lock surfaces opaque black while handing off to display power-off or suspend.
+  void holdIdleFade();
+  /// Cancel any active idle fade and restore normal lock-screen visibility.
+  void clearIdleFade();
 
   template <typename Fn> void forEachSurface(Fn&& fn) {
     for (auto& instance : m_instances) {
@@ -128,6 +135,7 @@ private:
   void suppressEntryTransition();
   void flushPendingOutputPowerOff();
   void armOutputPowerOffTimeout();
+  void onIdleFadeSurfaceComplete(std::uint64_t generation);
   void applyLockscreenStyle(LockSurface& surface) const;
   void applyOutputRestriction();
   void applyWallpaperStyleToSurfaces();
@@ -196,6 +204,11 @@ private:
   std::function<void(bool)> m_pendingOutputPowerOff;
   std::uint64_t m_outputPowerOffGeneration = 0;
   bool m_outputPowerOffQueued = false;
+  std::function<void()> m_onIdleFadeComplete;
+  std::uint64_t m_idleFadeGeneration = 0;
+  std::uint32_t m_idleFadeTarget = 0;
+  std::uint32_t m_idleFadeCompletions = 0;
+  bool m_idleFadeHeld = false;
   std::function<void()> m_onSessionLocked;
   std::function<void()> m_onSessionUnlocked;
   std::function<void()> m_onLockAborted;

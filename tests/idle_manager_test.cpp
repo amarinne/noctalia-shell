@@ -168,6 +168,7 @@ namespace {
     std::vector<Action> actions;
     std::function<void()> fadeComplete;
     int fadesEnded = 0;
+    std::vector<IdleManager::GraceEndInfo> fadeEnds;
 
     explicit Fixture(std::vector<IdleBehaviorConfig> behaviors, float fadeSeconds = 0.0F) {
       TEST_CHECK(wayland.connect());
@@ -176,7 +177,10 @@ namespace {
           [this](const std::string&, std::chrono::milliseconds, bool, std::function<void()> complete) {
             fadeComplete = std::move(complete);
           },
-          [this](bool, bool) { ++fadesEnded; }
+          [this](const IdleManager::GraceEndInfo& info) {
+            ++fadesEnded;
+            fadeEnds.push_back(info);
+          }
       ));
       idle.setActionRunner([this](const IdleBehaviorConfig& behavior, const IdleActionRequest& action) {
         actions.push_back({behavior.name, action.kind, action.command});
@@ -339,6 +343,9 @@ namespace {
     fixture.send(screen);
     fixture.finishFade();
     TEST_CHECK(fixture.fadesEnded == 1);
+    TEST_CHECK(!fixture.fadeEnds.back().userCancelled);
+    TEST_CHECK(fixture.fadeEnds.back().willLockSession);
+    TEST_CHECK(fixture.fadeEnds.back().willPowerOffOutputs);
     TEST_CHECK(
         fixture.actions
         == std::vector<Action>({
@@ -367,6 +374,8 @@ namespace {
     TEST_CHECK(fixture.server.notification(60000) == screen);
     fixture.send(screen, false);
     TEST_CHECK(fixture.fadesEnded == 1);
+    TEST_CHECK(fixture.fadeEnds.back().userCancelled);
+    TEST_CHECK(!fixture.fadeEnds.back().willPowerOffOutputs);
     fixture.finishFade();
     TEST_CHECK(fixture.actions.empty());
     TEST_CHECK(fixture.server.notification(5000) != screen);
@@ -400,6 +409,37 @@ namespace {
     fixture.send(restarted);
     fixture.finishFade();
     TEST_CHECK(fixture.actions == std::vector<Action>({{"screen-off", IdleActionKind::ScreenOff, ""}}));
+    TEST_CHECK(fixture.fadeEnds.back().willPowerOffOutputs);
+  }
+
+  void checkLockedScreenOffGraceEndInfo() {
+    Fixture fixture(
+        {
+            {.name = "screen-off", .timeoutSeconds = 60, .action = "screen_off", .lockedTimeoutSeconds = 5},
+            {.name = "custom", .timeoutSeconds = 0, .action = "command", .command = "ping", .lockedTimeoutSeconds = 9},
+        },
+        2.0F
+    );
+    fixture.idle.setSessionLocked(true);
+    fixture.sync();
+    const auto lockedScreen = fixture.server.notification(5000);
+    const auto lockedCustom = fixture.server.notification(9000);
+
+    fixture.send(lockedScreen);
+    fixture.finishFade();
+    TEST_CHECK(fixture.fadesEnded == 1);
+    TEST_CHECK(!fixture.fadeEnds.back().userCancelled);
+    TEST_CHECK(!fixture.fadeEnds.back().willLockSession);
+    TEST_CHECK(fixture.fadeEnds.back().willPowerOffOutputs);
+    TEST_CHECK(fixture.actions == std::vector<Action>({{"screen-off", IdleActionKind::ScreenOff, ""}}));
+
+    fixture.send(lockedCustom);
+    fixture.finishFade();
+    TEST_CHECK(fixture.fadesEnded == 2);
+    TEST_CHECK(!fixture.fadeEnds.back().userCancelled);
+    TEST_CHECK(!fixture.fadeEnds.back().willLockSession);
+    TEST_CHECK(!fixture.fadeEnds.back().willPowerOffOutputs);
+    TEST_CHECK(fixture.actions.back() == Action({"custom", IdleActionKind::Command, "ping"}));
   }
 
 } // namespace
@@ -411,4 +451,5 @@ int main() {
   checkLockDuringFade();
   checkLockDuringCancelledFade();
   checkScreenSaverInhibitCancelsFadeAndRestartsAfterRelease();
+  checkLockedScreenOffGraceEndInfo();
 }

@@ -624,6 +624,20 @@ LockSurface::LockSurface(WaylandConnection& connection, ConfigService* config) :
     m_transitionCover = static_cast<LockscreenTransitionCover*>(m_root.addChild(std::move(transitionCover)));
   }
 
+  m_root.addChild(
+      ui::box({
+          .out = &m_idleFadeOverlay,
+          .fill = fixedColorSpec(rgba(0.0F, 0.0F, 0.0F, 1.0F)),
+          .opacity = 0.0F,
+          .visible = false,
+          .participatesInLayout = false,
+          .configure = [](Box& box) {
+            box.setZIndex(2000);
+            box.setHitTestVisible(false);
+          },
+      })
+  );
+
   m_inputDispatcher.setSceneRoot(&m_root);
   m_inputDispatcher.setCursorShapeCallback([this](std::uint32_t serial, std::uint32_t shape) {
     m_connection.setCursorShape(serial, shape);
@@ -995,6 +1009,59 @@ void LockSurface::setBlackout(bool blackout) {
   requestLayout();
 }
 
+void LockSurface::startIdleFade(std::chrono::milliseconds fadeIn, std::function<void()> onComplete) {
+  cancelIdleFadeAnimation();
+  m_pendingIdleFade.reset();
+  m_onIdleFadeComplete = std::move(onComplete);
+  if (m_idleFadeOverlay == nullptr) {
+    auto cb = std::exchange(m_onIdleFadeComplete, {});
+    if (cb) {
+      cb();
+    }
+    return;
+  }
+  const auto duration = std::max(std::chrono::milliseconds(1), fadeIn);
+  m_idleFadeOverlay->setVisible(true);
+  if (width() > 0 && height() > 0) {
+    layoutIdleFadeOverlay();
+    beginIdleFadeAnimation(duration);
+  } else {
+    m_pendingIdleFade = duration;
+    requestLayout();
+  }
+  requestRedraw();
+}
+
+void LockSurface::holdIdleFadeOpaque() {
+  cancelIdleFadeAnimation();
+  m_pendingIdleFade.reset();
+  m_onIdleFadeComplete = {};
+  if (m_idleFadeOverlay == nullptr) {
+    return;
+  }
+  m_idleFadeOverlay->setVisible(true);
+  m_idleFadeOverlay->setOpacity(1.0F);
+  if (width() > 0 && height() > 0) {
+    layoutIdleFadeOverlay();
+  }
+  requestRedraw();
+}
+
+void LockSurface::clearIdleFade() {
+  cancelIdleFadeAnimation();
+  m_pendingIdleFade.reset();
+  m_onIdleFadeComplete = {};
+  if (m_idleFadeOverlay == nullptr) {
+    return;
+  }
+  if (!m_idleFadeOverlay->visible() && m_idleFadeOverlay->opacity() == 0.0F) {
+    return;
+  }
+  m_idleFadeOverlay->setOpacity(0.0F);
+  m_idleFadeOverlay->setVisible(false);
+  requestRedraw();
+}
+
 void LockSurface::setOnLogin(std::function<void()> onLogin) { m_onLogin = std::move(onLogin); }
 
 void LockSurface::setOnCycleLayout(std::function<void()> onCycleLayout) { m_onCycleLayout = std::move(onCycleLayout); }
@@ -1172,6 +1239,7 @@ void LockSurface::layoutCoverOnly(std::uint32_t width, std::uint32_t height) {
   m_authPanel->setVisible(false);
   layoutTransitionCover();
   syncTransitionCover();
+  layoutIdleFadeOverlay();
 }
 
 void LockSurface::layoutTransitionCover() {
@@ -1206,6 +1274,52 @@ void LockSurface::cancelTransitionAnimation() {
   if (const auto animation = std::exchange(m_transitionAnimation, 0); animation != 0) {
     m_animations.cancel(animation);
   }
+}
+
+void LockSurface::layoutIdleFadeOverlay() {
+  if (m_idleFadeOverlay == nullptr) {
+    return;
+  }
+  m_idleFadeOverlay->setPosition(0.0F, 0.0F);
+  m_idleFadeOverlay->setSize(static_cast<float>(width()), static_cast<float>(height()));
+}
+
+void LockSurface::cancelIdleFadeAnimation() {
+  if (const auto animation = std::exchange(m_idleFadeAnimation, 0); animation != 0) {
+    m_animations.cancel(animation);
+  }
+}
+
+void LockSurface::beginIdleFadeAnimation(std::chrono::milliseconds fadeIn) {
+  if (m_idleFadeOverlay == nullptr) {
+    auto cb = std::exchange(m_onIdleFadeComplete, {});
+    if (cb) {
+      cb();
+    }
+    return;
+  }
+  cancelIdleFadeAnimation();
+  m_idleFadeOverlay->setVisible(true);
+  layoutIdleFadeOverlay();
+  const float start = m_idleFadeOverlay->opacity();
+  const auto durationMs = static_cast<float>(fadeIn.count());
+  Box* overlay = m_idleFadeOverlay;
+  m_idleFadeAnimation = m_animations.animateTimer(
+      start, 1.0F, durationMs, Easing::EaseInOutCubic, [overlay](float opacity) { overlay->setOpacity(opacity); },
+      [this] {
+        m_idleFadeAnimation = 0;
+        if (m_idleFadeOverlay != nullptr) {
+          m_idleFadeOverlay->setOpacity(1.0F);
+        }
+        requestRedraw();
+        auto cb = std::exchange(m_onIdleFadeComplete, {});
+        if (cb) {
+          cb();
+        }
+      },
+      overlay
+  );
+  requestRedraw();
 }
 
 void LockSurface::beginEnterAnimation() {
@@ -1255,6 +1369,11 @@ void LockSurface::prepareFrame(bool needsUpdate, bool needsLayout) {
     if (ensureTransitionCaptureTexture()) {
       UiPhaseScope layoutPhase(UiPhase::Layout);
       layoutCoverOnly(width(), height());
+      if (m_pendingIdleFade.has_value()) {
+        const auto fadeIn = *m_pendingIdleFade;
+        m_pendingIdleFade.reset();
+        beginIdleFadeAnimation(fadeIn);
+      }
       return;
     }
     m_transitionPhase = TransitionPhase::Disabled;
@@ -1275,6 +1394,12 @@ void LockSurface::prepareFrame(bool needsUpdate, bool needsLayout) {
   if (needsUpdate || needsLayout) {
     UiPhaseScope layoutPhase(UiPhase::Layout);
     layoutScene(width(), height());
+  }
+
+  if (m_pendingIdleFade.has_value()) {
+    const auto fadeIn = *m_pendingIdleFade;
+    m_pendingIdleFade.reset();
+    beginIdleFadeAnimation(fadeIn);
   }
 }
 
@@ -1321,6 +1446,7 @@ void LockSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
     }
     layoutTransitionCover();
     syncTransitionCover();
+    layoutIdleFadeOverlay();
     return;
   }
 
@@ -1669,6 +1795,7 @@ void LockSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
   }
   layoutTransitionCover();
   syncTransitionCover();
+  layoutIdleFadeOverlay();
 }
 
 void LockSurface::updateCopy() {
@@ -2277,6 +2404,7 @@ void LockSurface::forceRepaintAfterResume() {
     m_transitionProgress = 1.0F;
   }
   syncTransitionCover();
+  clearIdleFade();
   requestUpdate();
   requestRedraw();
 }
