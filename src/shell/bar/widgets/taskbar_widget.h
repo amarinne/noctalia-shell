@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -26,6 +27,11 @@ class Label;
 class TaskbarWidgetTestAccess;
 struct wl_output;
 struct zwlr_foreign_toplevel_handle_v1;
+
+enum class TaskbarLabelSource {
+  Id,
+  Name,
+};
 
 enum class WorkspaceLabelPlacement {
   Corner,
@@ -47,6 +53,7 @@ struct TaskbarWidgetOptions {
   std::string middleClickCommand;
   bool onlyActiveWorkspace = false;
   bool showWorkspaceLabel = true;
+  TaskbarLabelSource labelSource = TaskbarLabelSource::Name;
   WorkspaceLabelPlacement workspaceLabelPlacement = WorkspaceLabelPlacement::Corner;
   WorkspaceGroupContent workspaceGroupContent = WorkspaceGroupContent::Icons;
   ColorSpec workspaceGroupActiveBorderColor = colorSpecFromRole(ColorRole::Primary);
@@ -114,6 +121,7 @@ private:
     // matching stay on title.
     std::string displayName;
     ResolvedIcon icon;
+    std::shared_ptr<const ToplevelIconPixels> iconPixels;
     std::string workspaceKey;
     std::string workspaceWindowId;
     // Authoritative compositor window identity for focus/close actions.
@@ -214,16 +222,24 @@ private:
   void buildTaskButtons(Renderer& renderer);
   void updateModels();
   void syncWorkspaceGroupingCapability();
-  static std::string toLower(const std::string& value);
   static const std::string& displayTitle(const TaskModel& task) noexcept;
   static std::string workspaceLabel(const Workspace& workspace, std::size_t index);
+  static std::string workspaceGroupLabel(
+      const Workspace& workspace, std::size_t index, std::string_view displayKey, TaskbarLabelSource source
+  );
   static ModelComparison compareModels(
       bool groupByWorkspace, const std::vector<TaskModel>& previousTasks,
       const std::vector<WorkspaceModel>& previousWorkspaces, const std::vector<TaskModel>& nextTasks,
       const std::vector<WorkspaceModel>& nextWorkspaces
   );
   void buildDesktopIconIndex();
-  ResolvedIcon resolveIcon(const std::string& appId, const std::string& iconNameOrPath);
+  ResolvedIcon resolveIconName(const std::string& name);
+  ResolvedIcon
+  resolveIcon(const std::string& appId, const std::string& iconNameOrPath, const std::string& customIconName = {});
+  void resolveTaskIcon(
+      TaskModel& task, const std::string& appId, const std::string& desktopIconName, const std::string& windowIconName,
+      const std::shared_ptr<const ToplevelIconPixels>& windowIconPixels
+  );
   void openTaskContextMenu(const TaskModel& task, InputArea& area, const std::vector<TaskRef>& members = {});
   void activateAdjacentWorkspace(int direction);
   void activateAdjacentTask(int direction);

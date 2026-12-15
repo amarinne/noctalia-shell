@@ -9,6 +9,7 @@
 #include "render/scene/node.h"
 #include "shell/dock/dock_geometry.h"
 #include "shell/dock/dock_items.h"
+#include "shell/smart_auto_hide.h"
 #include "shell/tooltip/tooltip_manager.h"
 #include "shell/wayland/layer_surface.h"
 #include "ui/builders.h"
@@ -40,71 +41,14 @@ namespace shell::dock {
 
     [[nodiscard]] bool dockUsesAnyAutoHide(const DockConfig& cfg) noexcept { return cfg.isAutoHideEnabled(); }
 
-    bool workspaceKeyMatchesAssignment(std::string_view assignmentKey, const Workspace& workspace) {
-      if (assignmentKey.empty()) {
-        return false;
-      }
-      if (!workspace.id.empty() && assignmentKey == workspace.id) {
-        return true;
-      }
-      if (!workspace.name.empty() && assignmentKey == workspace.name) {
-        return true;
-      }
-      if (workspace.index > 0 && assignmentKey == std::to_string(workspace.index)) {
-        return true;
-      }
-      return false;
-    }
-
-    bool activeWorkspaceHasWindows(const CompositorPlatform& platform, wl_output* output) {
-      const auto workspaces = platform.workspaces(output);
-      const Workspace* active = nullptr;
-      for (const auto& workspace : workspaces) {
-        if (workspace.active) {
-          active = &workspace;
-          break;
-        }
-      }
-      if (active == nullptr) {
-        return false;
-      }
-
-      const auto assignments = platform.workspaceWindowAssignments(output);
-      for (const auto& assignment : assignments) {
-        if (workspaceKeyMatchesAssignment(assignment.workspaceKey, *active)) {
-          return true;
-        }
-      }
-      if (!assignments.empty()) {
-        return false;
-      }
-      return active->occupied;
-    }
-
-    [[nodiscard]] bool compositorOverviewOpen(const CompositorPlatform& platform) noexcept {
-      return platform.hasOverviewState() && platform.isOverviewOpen();
-    }
-
-    [[nodiscard]] bool smartAutoHideWantsPinnedVisible(const CompositorPlatform& platform, wl_output* output) {
-      if (compositorOverviewOpen(platform)) {
-        return true;
-      }
-      return !activeWorkspaceHasWindows(platform, output);
-    }
-
-    [[nodiscard]] bool overviewAutoHideWantsPinnedVisible(const CompositorPlatform& platform) {
-      return compositorOverviewOpen(platform);
-    }
-
     // Pinned-visibility preference for the configured auto-hide mode.
     [[nodiscard]] bool
     wantsPinnedVisible(const DockConfig& cfg, const CompositorPlatform& platform, wl_output* output) {
       if (cfg.overviewAutoHide) {
-        return overviewAutoHideWantsPinnedVisible(platform);
+        return platform.hasOverviewState() && platform.isOverviewOpen();
       }
-      return smartAutoHideWantsPinnedVisible(platform, output);
+      return shell::smart_auto_hide::smartWantsPinnedVisible(platform, output);
     }
-
     void applyDockScrollOffset(DockInstance& instance, const DockConfig& cfg) {
       if (instance.row == nullptr) {
         return;
@@ -115,6 +59,36 @@ namespace shell::dock {
       } else {
         instance.row->setPosition(-instance.scrollOffset, instance.row->y());
       }
+    }
+
+    // While slid away or waiting for the reveal dwell use the edge strip; when pinned or hovered use the
+    // unslid capsule region. Never hit-test the slide-translated panel: it goes off-surface when
+    // smart_auto_hide flips to pinned before hideOpacity recovers (dock rebuild on a new window).
+    void syncDockInputRegion(DockInstance& instance) {
+      if (instance.surface == nullptr) {
+        return;
+      }
+      const int surfW = static_cast<int>(instance.surface->width());
+      const int surfH = static_cast<int>(instance.surface->height());
+      if (surfW <= 0 || surfH <= 0) {
+        return;
+      }
+
+      const auto& cfg = instance.config;
+      const bool revealed = !dockUsesAnyAutoHide(cfg)
+          || ((instance.pointerInside || (dockUsesPinnedVisibility(cfg) && instance.smartAutoHidePinnedVisible))
+              && !instance.revealTimer.active());
+      if (!revealed && cfg.overviewAutoHide) {
+        // Overview-only docks never reveal from the edge trigger, so a hidden dock takes no
+        // pointer input at all instead of keeping the trigger strip hoverable.
+        instance.surface->setInputRegion({});
+        return;
+      }
+      instance.surface->setInputRegion(
+          shell::dock::computeInputRegion(
+              cfg, instance.panelGeometry, surfW, surfH, !revealed, instance.fractionalScale, instance.pointerInside
+          )
+      );
     }
 
   } // namespace
@@ -172,42 +146,21 @@ namespace shell::dock {
     }
   }
 
-  // While slid away or waiting for the reveal dwell use the edge strip; when pinned or hovered use the
-  // unslid capsule region. Never hit-test the slide-translated panel: it goes off-surface when
-  // smart_auto_hide flips to pinned before hideOpacity recovers (dock rebuild on a new window).
-  void syncDockAutoHideInputRegion(DockInstance& instance, const DockConfig& cfg) {
-    if (instance.surface == nullptr) {
+  void setDockPointerInside(DockInstance& instance, bool inside) {
+    if (instance.pointerInside == inside) {
       return;
     }
-    const int surfW = static_cast<int>(instance.surface->width());
-    const int surfH = static_cast<int>(instance.surface->height());
-    if (surfW <= 0 || surfH <= 0) {
-      return;
+    instance.pointerInside = inside;
+    // Sliding docks update their region when the reveal or hide starts.
+    if (instance.config.magnification
+        && !dockUsesSlideAutoHide(instance.config, instance)
+        && instance.surface != nullptr) {
+      syncDockInputRegion(instance);
+      // Input must follow hover even when the compositor delays the next frame callback.
+      if (auto* surface = instance.surface->wlSurface()) {
+        wl_surface_commit(surface);
+      }
     }
-
-    if (!dockUsesAnyAutoHide(cfg)) {
-      instance.surface->setInputRegion(
-          shell::dock::computeInputRegion(cfg, instance.panelGeometry, surfW, surfH, false, instance.fractionalScale)
-      );
-      return;
-    }
-
-    const bool revealed =
-        (instance.pointerInside || (dockUsesPinnedVisibility(cfg) && instance.smartAutoHidePinnedVisible))
-        && !instance.revealTimer.active();
-    if (revealed) {
-      instance.surface->setInputRegion({InputRect{0, 0, surfW, surfH}});
-      return;
-    }
-    if (cfg.overviewAutoHide) {
-      // Overview-only docks never reveal from the edge trigger, so a hidden dock takes no
-      // pointer input at all instead of keeping the trigger strip hoverable.
-      instance.surface->setInputRegion({});
-      return;
-    }
-    instance.surface->setInputRegion(
-        shell::dock::computeInputRegion(cfg, instance.panelGeometry, surfW, surfH, !revealed, instance.fractionalScale)
-    );
   }
 
   void applyDockCompositorBlur(DockInstance& instance, const DockConfig& cfg) {
@@ -215,14 +168,15 @@ namespace shell::dock {
       return;
     }
     if (!cfg.compositorBlur) {
-      instance.surface->clearBlurRegion();
+      instance.surface->releaseBlurEffect();
       return;
     }
-    // Compositor blur is independent of scene opacity — clear it while auto-hide
+    // Compositor blur is independent of scene opacity: empty it while auto-hide
     // has faded the dock out so a transparent buffer does not leave a blur halo.
+    // Empty, not cleared: without an effect object, compositor blur rules cover the whole surface.
     constexpr float kBlurVisibleOpacity = 0.02F;
     if (dockUsesAnyAutoHide(cfg) && instance.hideOpacity < kBlurVisibleOpacity) {
-      instance.surface->clearBlurRegion();
+      instance.surface->setBlurRegion({});
       return;
     }
     if (instance.panel == nullptr) {
@@ -437,15 +391,16 @@ namespace shell::dock {
       instance.slideHiddenDy = 0.0F;
     }
     syncDockSlideLayerTransform(instance, cfg);
-    syncDockAutoHideInputRegion(instance, cfg);
+    syncDockInputRegion(instance);
 
     applyDockCompositorBlur(instance, cfg);
 
     // Palette reactivity.
     instance.paletteConn = paletteChanged().connect([inst = &instance] {
       applyPanelPalette(*inst, inst->config);
-      if (inst->surface)
+      if (inst->surface) {
         inst->surface->requestRedraw();
+      }
     });
 
     if (callbacks.updateVisuals) {
@@ -454,8 +409,9 @@ namespace shell::dock {
   }
 
   void applyPanelPalette(DockInstance& instance, const DockConfig& cfg) {
-    if (instance.panel == nullptr)
+    if (instance.panel == nullptr) {
       return;
+    }
     const float opacity = cfg.backgroundOpacity;
     instance.panel->setFill(colorSpecFromRole(ColorRole::Surface, opacity));
     instance.panel->setBorder(cfg.border, cfg.borderWidth);
@@ -496,7 +452,7 @@ namespace shell::dock {
     const float current = inst.hideOpacity;
     if (current >= kSettledThreshold) {
       inst.hideOpacity = 1.0F;
-      syncDockAutoHideInputRegion(inst, cfg);
+      syncDockInputRegion(inst);
       inst.surface->requestRedraw();
       return;
     }
@@ -514,7 +470,7 @@ namespace shell::dock {
           inst.hideAnimId = 0;
         }
     );
-    syncDockAutoHideInputRegion(inst, cfg);
+    syncDockInputRegion(inst);
     inst.surface->requestRedraw();
   }
 
@@ -538,7 +494,7 @@ namespace shell::dock {
       if (inst.surface != nullptr) {
         syncDockSlideLayerTransform(inst, inst.config);
         applyDockCompositorBlur(inst, inst.config);
-        syncDockAutoHideInputRegion(inst, inst.config);
+        syncDockInputRegion(inst);
         inst.surface->requestRedraw();
       }
       return;
@@ -556,7 +512,7 @@ namespace shell::dock {
           inst.hideAnimId = 0;
         }
     );
-    syncDockAutoHideInputRegion(inst, inst.config);
+    syncDockInputRegion(inst);
     if (inst.surface) {
       inst.surface->requestRedraw();
     }

@@ -262,7 +262,8 @@ namespace settings {
             .minHeight = Style::controlHeight * scale,
             .paddingV = Style::spaceSm * scale,
             .paddingH = Style::spaceMd * scale,
-            .radius = Style::scaledRadiusMd(scale),
+            .styleRadius = Style::radiusMd,
+            .styleRadiusScale = scale,
             .flexGrow = 1.0F,
             .onClick = [commitName, commitTimeout, commitLockedTimeout, lockedTimeoutBlockRaw,
                         applyHostedEditor = ctx.afterIdleBehaviorApply, closeHostedEditor = ctx.closeHostedEditor] {

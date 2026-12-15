@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -39,6 +40,8 @@ public:
   void setControlHeight(float height);
   void setHorizontalPadding(float padding);
   void setClearButtonEnabled(bool enabled);
+  // Positive logical width; zero restores the height-based default.
+  void setClearButtonWidth(float width);
   void setPasswordMode(bool enabled);
   void setCursorVisible(bool visible);
   /// Shows a password-mode value as plain text. Display only: the field keeps password semantics (no
@@ -58,6 +61,7 @@ public:
   void setMinLayoutWidth(float width);
   void setTextAlign(TextAlign align);
   void setOnChange(std::function<void(const std::string&)> callback);
+  void setOnCompositionChange(std::function<void(bool)> callback);
   void setOnSubmit(std::function<void(const std::string&)> callback);
   void setOnKeyEvent(std::function<bool(std::uint32_t sym, std::uint32_t modifiers)> callback);
   void setOnFocusLoss(std::function<void()> callback);
@@ -75,6 +79,8 @@ public:
   bool enabled() const noexcept { return m_enabled; }
   bool passwordRevealed() const noexcept { return m_passwordRevealed; }
   void selectAll();
+  // UTF-8 byte offsets advance to the next character boundary, preserving selection direction.
+  void selectRange(std::size_t start, std::size_t end);
   void moveCaretLeft(bool shift = false);
   void moveCaretRight(bool shift = false);
 
@@ -90,6 +96,7 @@ public:
 
   const std::string& value() const noexcept { return m_value; }
   InputArea* inputArea() const noexcept { return m_inputArea; }
+  bool composing() const noexcept { return m_preeditLen != 0; }
   bool invalid() const noexcept { return m_invalid; }
 
   TextInputState textInputState() const override;
@@ -113,10 +120,18 @@ private:
     bool operator==(const EditSnapshot&) const = default;
   };
 
+  struct PreeditReplacedSelection {
+    std::string text;
+    std::size_t cursorOffset = 0;
+    std::size_t anchorOffset = 0;
+  };
+
   void doLayout(Renderer& renderer) override;
   LayoutSize doMeasure(Renderer& renderer, const LayoutConstraints& constraints) override;
   void handleKey(std::uint32_t sym, std::uint32_t utf32, std::uint32_t modifiers, bool preedit = false);
   void notifyTextInputStateChanged(TextInputChangeCause cause);
+  bool notifyCompositionChanged();
+  void stashSelectionForPreedit();
   bool removePreeditText();
   bool deleteSurroundingText(std::uint32_t beforeLength, std::uint32_t afterLength);
   void applyVisualState();
@@ -184,6 +199,7 @@ private:
   void syncSelectionLineRects(std::size_t count);
 
   void markTextContentChanged();
+  void ensureCursorStopsFresh();
   void rebuildCursorStops(Renderer& renderer);
   void rebuildCursorStopsFull(Renderer& renderer);
   void recomputeContentLeadSlack(Renderer& renderer, float width, bool showClearButton);
@@ -206,10 +222,13 @@ private:
 
   std::string m_value;
   std::string m_placeholder;
+  std::uint64_t m_editRevision = 0;
   std::size_t m_cursorPos = 0;
   std::size_t m_selectionAnchor = 0;
   std::size_t m_preeditStart = 0;
   std::size_t m_preeditLen = 0;
+  // Selection hidden while an uncommitted preedit overlays it; restored on preedit cancel/removal.
+  std::optional<PreeditReplacedSelection> m_preeditReplaced;
   std::vector<EditSnapshot> m_undoStack;
   std::vector<EditSnapshot> m_redoStack;
   EditCoalesceKind m_lastEditCoalesceKind = EditCoalesceKind::None;
@@ -247,6 +266,8 @@ private:
   Timer m_cursorBlinkTimer;
 
   std::function<void(const std::string&)> m_onChange;
+  std::function<void(bool)> m_onCompositionChange;
+  bool m_reportedComposing = false;
   std::function<void(const std::string&)> m_onSubmit;
   std::function<bool(std::uint32_t, std::uint32_t)> m_onKeyEvent;
   std::function<void()> m_onFocusLoss;
@@ -256,6 +277,7 @@ private:
   float m_fontSize = Style::fontSizeBody;
   float m_controlHeight = Style::controlHeight;
   float m_horizontalPadding = Style::spaceMd;
+  float m_clearButtonWidth = 0.0F;
   bool m_clearButtonEnabled = false;
   bool m_passwordMode = false;
   bool m_passwordRevealed = false;
@@ -267,6 +289,9 @@ private:
   float m_surfaceOpacity = 1.0F;
   float m_frameRadius = Style::radiusMd;
   bool m_enabled = true;
+  // Retained from doLayout() (same surface-stable lifetime contract as Image::m_renderer) so pointer
+  // hit-testing and navigation can refresh cursor stops immediately after preedit removal.
+  Renderer* m_renderer = nullptr;
   TextInputService* m_textInputService = nullptr;
   float m_minLayoutWidth = 0.0F;
   float m_contentLeadSlack = 0.0F;
@@ -285,6 +310,7 @@ private:
   std::size_t m_pointerSelectPivotEnd = 0;
   Signal<>::ScopedConnection m_paletteConn;
   Signal<>::ScopedConnection m_inputBordersConn;
+  Signal<>::ScopedConnection m_radiusConn;
 
   // Detects synchronous self-destruction from user callbacks (onSubmit/onKeyEvent
   // can close a dialog that owns this Input). handleKey takes a weak_ptr to it and

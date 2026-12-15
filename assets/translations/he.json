@@ -1082,7 +1082,6 @@
         },
         "picker": {
           "empty": "לא נמצאו וידג׳טים",
-          "instance-description": "וידג'ט בעל שם מסוג \"{type}\"",
           "instance-toggle": "וידג'ט בעל שם",
           "placeholder": "חיפוש וידג'טים…"
         },
@@ -1096,9 +1095,6 @@
           "groups": {
             "actions": "פעולות",
             "behavior": "התנהגות",
-            "grouping": "קיבוץ",
-            "presentation": "מצגת",
-            "runtime": "זמן ריצה",
             "taskbar": {
               "grouping": "קיבוץ",
               "windows": "חלונות",

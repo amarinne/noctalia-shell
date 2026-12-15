@@ -2,14 +2,17 @@
 
 #include "config/toml.h"
 #include "scripting/plugin_layer_config.h"
+#include "scripting/script_runtime_types.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -27,7 +30,10 @@ namespace scripting {
     int height = 0;
     int x = 0; // position in logical output space
     int y = 0;
-    int scale = 1;
+    int scale = 1;      // integer wl_output scale
+    int pixelWidth = 0; // displayed (post-transform) size in pixels at scaleFactor
+    int pixelHeight = 0;
+    double scaleFactor = 1.0; // effective, possibly fractional, render scale
     bool focused = false;
   };
 
@@ -46,6 +52,25 @@ namespace scripting {
     bool allDay = false;
   };
 
+  // The shell's active MPRIS player as exposed to plugin scripts via noctalia.mediaPlayer().
+  // `positionMs` is the position at `sampledAt`; the binding projects it to call time while playing.
+  struct ScriptMediaPlayer {
+    std::string busName;
+    std::string identity;
+    std::string desktopEntry;
+    std::string status; // "Playing" | "Paused" | "Stopped"
+    std::string trackId;
+    std::string title;
+    std::vector<std::string> artists;
+    std::string album;
+    std::string url; // xesam:url, empty when absent
+    std::string artUrl;
+    double positionMs = 0.0;
+    double lengthMs = 0.0; // 0 when unknown
+    double rate = 1.0;
+    std::chrono::steady_clock::time_point sampledAt;
+  };
+
   class ScriptApiContext {
   public:
     using LoadSoundHook =
@@ -61,6 +86,18 @@ namespace scripting {
     )>;
     using IdleUnwatchHook = std::function<void(std::uint64_t hostId, int watchId)>;
     using ReleaseIdleWatchesHook = std::function<void(std::uint64_t hostId)>;
+    // `data` is null for the "reset" event. Returns false when the runtime's event queue refused the message.
+    using CompositorEventDelivery =
+        std::function<bool(std::string_view event, std::shared_ptr<const compositors::CompositorEventPayload> data)>;
+    using CompositorSubscribeHook = std::function<void(
+        std::uint64_t hostId, int subscriptionId, std::vector<std::string> events, CompositorEventDelivery delivery
+    )>;
+    using CompositorUnsubscribeHook = std::function<void(std::uint64_t hostId, int subscriptionId)>;
+    using ReleaseCompositorSubscriptionsHook = std::function<void(std::uint64_t hostId)>;
+    using NightLightWatchDelivery = std::function<void(ScriptNightLightState state)>;
+    using NightLightCommandHook = std::function<void(ScriptNightLightCommand command, bool value)>;
+    using NightLightTemperatureHook = std::function<void(std::uint64_t hostId, std::optional<int> kelvin)>;
+    using ReleaseNightLightTemperatureHook = std::function<void(std::uint64_t hostId)>;
     using LayerCommandHook = std::function<
         void(PluginLayerCommand command, const std::string& entryId, const PluginLayerConfigPatch& patch)>;
     using ShowOsdHook = std::function<void(const std::string&, const std::string&, std::optional<double>, bool)>;
@@ -89,7 +126,7 @@ namespace scripting {
       return it != m_wallpaperPaths.end() ? std::optional<std::string>{it->second} : std::nullopt;
     }
 
-    // Output snapshot — refreshed on the main thread, copied out under lock so that
+    // Output snapshot, refreshed on the main thread, copied out under lock so that
     // script bindings (which run on a worker thread) read it race-free.
     void setOutputs(std::vector<ScriptOutputInfo> outputs) {
       std::scoped_lock lock(m_mutex);
@@ -101,10 +138,24 @@ namespace scripting {
       return m_outputs;
     }
 
+    // Focused output connector, copied whenever the main thread already resolves it (output
+    // changes, workspace changes, bar widget and shortcut calls); empty when none.
+    // shortcut: no dedicated focus-change event drives it, so a focus move with no workspace
+    // change, bar widget or shortcut call is missed; publish from a focus event if one exists.
+    void setFocusedOutputName(std::string_view name) {
+      std::scoped_lock lock(m_mutex);
+      m_focusedOutputName = name;
+    }
+
+    std::string focusedOutputName() const {
+      std::scoped_lock lock(m_mutex);
+      return m_focusedOutputName;
+    }
+
     using ConfigSnapshotListener = std::function<
         void(const std::shared_ptr<const toml::table>& previous, const std::shared_ptr<const toml::table>& current)>;
 
-    // Effective shell config, serialized via config_export::serialize — published on the
+    // Effective shell config, serialized via config_export::serialize: published on the
     // main thread on every config (re)load, read from script worker threads. The pointed-to
     // table is immutable; bindings hold the shared_ptr for the duration of one lookup.
     // Listeners run on the publishing thread after the swap, outside the lock.
@@ -141,7 +192,7 @@ namespace scripting {
       return m_configSnapshot;
     }
 
-    // Latest text clipboard content — mirrored from ClipboardService on the
+    // Latest text clipboard content, mirrored from ClipboardService on the
     // main thread so script bindings read it synchronously and race-free.
     void setClipboardText(std::optional<std::string> text) {
       std::scoped_lock lock(m_mutex);
@@ -167,7 +218,19 @@ namespace scripting {
       return m_calendarEvents;
     }
 
-    // Shell [shell].time_format / date_format — mirrored for noctalia.timeFormat() / dateFormat().
+    // Active MPRIS player, mirrored from MprisService on the main thread on every player change and
+    // position sample. Null while there is no active player or no MPRIS service.
+    void setMediaPlayer(std::shared_ptr<const ScriptMediaPlayer> player) {
+      std::scoped_lock lock(m_mutex);
+      m_mediaPlayer = std::move(player);
+    }
+
+    std::shared_ptr<const ScriptMediaPlayer> mediaPlayer() const {
+      std::scoped_lock lock(m_mutex);
+      return m_mediaPlayer;
+    }
+
+    // Shell [shell].time_format / date_format: mirrored for noctalia.timeFormat() / dateFormat().
     void setTimeFormat(std::string format) {
       std::scoped_lock lock(m_mutex);
       m_timeFormat = std::move(format);
@@ -303,6 +366,129 @@ namespace scripting {
 
     ReleaseIdleWatchesHook releaseIdleWatchesHook() const { return m_releaseIdleWatchesHook; }
 
+    // noctalia.compositor.subscribe()/unsubscribe(). Wired to CompositorEventSubscriptions in Application; invoked
+    // only on the main thread (from dispatchSideEffects). The release hook runs when a Luau host dies.
+    void setCompositorSubscribeHook(CompositorSubscribeHook hook) { m_compositorSubscribeHook = std::move(hook); }
+
+    void invokeCompositorSubscribe(
+        std::uint64_t hostId, int subscriptionId, std::vector<std::string> events, CompositorEventDelivery delivery
+    ) const {
+      if (m_compositorSubscribeHook) {
+        m_compositorSubscribeHook(hostId, subscriptionId, std::move(events), std::move(delivery));
+      }
+    }
+
+    void setCompositorUnsubscribeHook(CompositorUnsubscribeHook hook) { m_compositorUnsubscribeHook = std::move(hook); }
+
+    void invokeCompositorUnsubscribe(std::uint64_t hostId, int subscriptionId) const {
+      if (m_compositorUnsubscribeHook) {
+        m_compositorUnsubscribeHook(hostId, subscriptionId);
+      }
+    }
+
+    void setReleaseCompositorSubscriptionsHook(ReleaseCompositorSubscriptionsHook hook) {
+      m_releaseCompositorSubscriptionsHook = std::move(hook);
+    }
+
+    ReleaseCompositorSubscriptionsHook releaseCompositorSubscriptionsHook() const {
+      return m_releaseCompositorSubscriptionsHook;
+    }
+
+    // noctalia.nightlight.state()/setEnabled()/toggle()/setForce()/toggleForce()/setTemperature()/watch().
+    // The snapshot is published from GammaService on the main thread; actions are queued as side
+    // effects so they run through the same runtime overrides as the bar widget and IPC.
+    void setNightLightState(ScriptNightLightState state) {
+      ScriptNightLightState current;
+      {
+        std::scoped_lock lock(m_mutex);
+        if (m_nightLightState == state) {
+          return;
+        }
+        m_nightLightState = state;
+        current = std::move(state);
+      }
+      notifyNightLightWatches(current);
+    }
+
+    ScriptNightLightState nightLightState() const {
+      std::scoped_lock lock(m_mutex);
+      return m_nightLightState;
+    }
+
+    void setNightLightCommandHook(NightLightCommandHook hook) { m_nightLightCommandHook = std::move(hook); }
+
+    void invokeNightLightCommand(ScriptNightLightCommand command, bool value) const {
+      if (m_nightLightCommandHook) {
+        m_nightLightCommandHook(command, value);
+      }
+    }
+
+    // noctalia.nightlight.setTemperature(). Wired to GammaService in Application, which records the
+    // setting host so the release hook, run when that host dies, clears only a temperature it still
+    // owns. Main thread only (from dispatchSideEffects and deferred host teardown).
+    void setNightLightTemperatureHook(NightLightTemperatureHook hook) { m_nightLightTemperatureHook = std::move(hook); }
+
+    void invokeNightLightTemperature(std::uint64_t hostId, std::optional<int> kelvin) const {
+      if (m_nightLightTemperatureHook) {
+        m_nightLightTemperatureHook(hostId, kelvin);
+      }
+    }
+
+    void setReleaseNightLightTemperatureHook(ReleaseNightLightTemperatureHook hook) {
+      m_releaseNightLightTemperatureHook = std::move(hook);
+    }
+
+    ReleaseNightLightTemperatureHook releaseNightLightTemperatureHook() const {
+      return m_releaseNightLightTemperatureHook;
+    }
+
+    void watchNightLight(std::uint64_t hostId, int watchId, NightLightWatchDelivery delivery) {
+      ScriptNightLightState current;
+      NightLightWatchDelivery initial = delivery;
+      {
+        std::scoped_lock lock(m_mutex);
+        current = m_nightLightState;
+        m_nightLightWatches[hostId][watchId] = std::move(delivery);
+      }
+      if (initial) {
+        initial(current);
+      }
+    }
+
+    void unwatchNightLight(std::uint64_t hostId, int watchId) {
+      std::scoped_lock lock(m_mutex);
+      const auto hostIt = m_nightLightWatches.find(hostId);
+      if (hostIt == m_nightLightWatches.end()) {
+        return;
+      }
+      hostIt->second.erase(watchId);
+      if (hostIt->second.empty()) {
+        m_nightLightWatches.erase(hostIt);
+      }
+    }
+
+    void releaseNightLightWatches(std::uint64_t hostId) {
+      std::scoped_lock lock(m_mutex);
+      m_nightLightWatches.erase(hostId);
+    }
+
+    void notifyNightLightWatches(const ScriptNightLightState& state) const {
+      std::vector<NightLightWatchDelivery> deliveries;
+      {
+        std::scoped_lock lock(m_mutex);
+        for (const auto& [hostId, watches] : m_nightLightWatches) {
+          (void)hostId;
+          for (const auto& [watchId, delivery] : watches) {
+            (void)watchId;
+            deliveries.push_back(delivery);
+          }
+        }
+      }
+      for (const auto& delivery : deliveries) {
+        delivery(state);
+      }
+    }
+
     // noctalia.layer.show()/hide()/configure(). Wired to PluginLayerHost in Application; main thread
     // only (from dispatchSideEffects).
     void setLayerCommandHook(LayerCommandHook hook) { m_layerCommandHook = std::move(hook); }
@@ -336,9 +522,11 @@ namespace scripting {
     std::string m_timeFormat;
     std::string m_dateFormat;
     std::vector<ScriptOutputInfo> m_outputs;
+    std::string m_focusedOutputName;
     std::unordered_map<std::string, std::string> m_wallpaperPaths;
     std::optional<std::string> m_clipboardText;
     std::shared_ptr<const std::vector<ScriptCalendarEvent>> m_calendarEvents;
+    std::shared_ptr<const ScriptMediaPlayer> m_mediaPlayer;
     std::function<void(const std::string&, bool)> m_wallpaperEnabledHook;
     std::function<void(const std::string&, const std::string&)> m_wallpaperHook;
     SetWallpaperMaskHook m_wallpaperMaskHook;
@@ -351,6 +539,14 @@ namespace scripting {
     IdleWatchHook m_idleWatchHook;
     IdleUnwatchHook m_idleUnwatchHook;
     ReleaseIdleWatchesHook m_releaseIdleWatchesHook;
+    CompositorSubscribeHook m_compositorSubscribeHook;
+    CompositorUnsubscribeHook m_compositorUnsubscribeHook;
+    ReleaseCompositorSubscriptionsHook m_releaseCompositorSubscriptionsHook;
+    ScriptNightLightState m_nightLightState;
+    std::unordered_map<std::uint64_t, std::unordered_map<int, NightLightWatchDelivery>> m_nightLightWatches;
+    NightLightCommandHook m_nightLightCommandHook;
+    NightLightTemperatureHook m_nightLightTemperatureHook;
+    ReleaseNightLightTemperatureHook m_releaseNightLightTemperatureHook;
     LayerCommandHook m_layerCommandHook;
     ShowOsdHook m_showOsdHook;
   };

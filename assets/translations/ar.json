@@ -1100,7 +1100,6 @@
         },
         "picker": {
           "empty": "لم يتم العثور على ودجت",
-          "instance-description": "ودجت مسمّاة من النوع \"{type}\"",
           "instance-toggle": "ودجت مسمّى",
           "placeholder": "البحث في ودجت..."
         },
@@ -1114,9 +1113,6 @@
           "groups": {
             "actions": "الإجراءات",
             "behavior": "السلوك",
-            "grouping": "التجميع",
-            "presentation": "العرض",
-            "runtime": "وقت التشغيل",
             "taskbar": {
               "grouping": "التجميع",
               "windows": "النوافذ",

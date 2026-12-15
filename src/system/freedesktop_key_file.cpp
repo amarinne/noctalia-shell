@@ -1,5 +1,7 @@
 #include "system/freedesktop_key_file.h"
 
+#include "util/string_utils.h"
+
 #include <cctype>
 #include <format>
 #include <fstream>
@@ -7,16 +9,6 @@
 #include <string_view>
 
 namespace {
-
-  std::string_view trimView(std::string_view value) {
-    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())) != 0) {
-      value.remove_prefix(1);
-    }
-    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())) != 0) {
-      value.remove_suffix(1);
-    }
-    return value;
-  }
 
   bool isContinuation(unsigned char value) { return (value & 0xC0U) == 0x80U; }
 
@@ -102,14 +94,14 @@ namespace freedesktop {
     if (!file.is_open()) {
       std::error_code error;
       if (!std::filesystem::exists(path, error) && !error) {
-        return std::unexpected(makeError(ParseFailure::NOT_FOUND, "file does not exist"));
+        return std::unexpected(makeError(ParseFailure::NotFound, "file does not exist"));
       }
-      return std::unexpected(makeError(ParseFailure::READ_ERROR, "cannot open file"));
+      return std::unexpected(makeError(ParseFailure::ReadError, "cannot open file"));
     }
 
     const std::string contents{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
     if (file.bad()) {
-      return std::unexpected(makeError(ParseFailure::READ_ERROR, "I/O error"));
+      return std::unexpected(makeError(ParseFailure::ReadError, "I/O error"));
     }
     return parseKeyFileContents(contents);
   }
@@ -128,11 +120,11 @@ namespace freedesktop {
       }
       if (!validUtf8(line)) {
         return std::unexpected(
-            makeError(ParseFailure::INVALID_ENCODING, "invalid UTF-8 at line " + std::to_string(lineNumber))
+            makeError(ParseFailure::InvalidEncoding, "invalid UTF-8 at line " + std::to_string(lineNumber))
         );
       }
 
-      const std::string_view trimmed = trimView(line);
+      const std::string_view trimmed = StringUtils::trimView(line);
       if (trimmed.empty() || trimmed.front() == '#') {
         continue;
       }
@@ -143,7 +135,7 @@ namespace freedesktop {
           currentSection.clear();
           continue;
         }
-        const std::string_view sectionName = trimView(trimmed.substr(1, trimmed.size() - 2));
+        const std::string_view sectionName = StringUtils::trimView(trimmed.substr(1, trimmed.size() - 2));
         if (sectionName.empty()) {
           result.diagnostics.push_back({lineNumber, "empty section name"});
           currentSection.clear();
@@ -169,12 +161,12 @@ namespace freedesktop {
         continue;
       }
 
-      const std::string key(trimView(trimmed.substr(0, equals)));
+      const std::string key(StringUtils::trimView(trimmed.substr(0, equals)));
       if (key.empty()) {
         result.diagnostics.push_back({lineNumber, "empty key"});
         continue;
       }
-      const std::string value(trimView(trimmed.substr(equals + 1)));
+      const std::string value(StringUtils::trimView(trimmed.substr(equals + 1)));
       auto& values = result.file.m_sections.at(currentSection);
       const auto [it, inserted] = values.insert_or_assign(key, value);
       if (!inserted) {

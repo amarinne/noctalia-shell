@@ -4,8 +4,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 class InputArea;
 class Node;
@@ -22,7 +24,10 @@ public:
     std::optional<std::string> key;
   };
 
-  InputDispatcher() = default;
+  InputDispatcher();
+  ~InputDispatcher();
+  InputDispatcher(const InputDispatcher&) = delete;
+  InputDispatcher& operator=(const InputDispatcher&) = delete;
 
   void setSceneRoot(Node* root);
   void setCursorShapeCallback(CursorShapeCallback callback);
@@ -52,7 +57,8 @@ public:
   void keyEvent(std::uint32_t sym, std::uint32_t utf32, std::uint32_t modifiers, bool pressed, bool preedit = false);
 
   // Focus management
-  void setFocus(InputArea* area);
+  // Preserve the IME conversation only while forwarding its in-flight edit on the same surface.
+  void setFocus(InputArea* area, bool preserveTextInput = false);
   void stashTabFocus();
   void restoreStashedTabFocus();
   TabFocusSnapshot captureTabFocus() const;
@@ -65,8 +71,21 @@ public:
   InputArea* focusedArea() const noexcept { return m_focusedArea; }
   InputArea* hoveredArea() const noexcept { return m_hoveredArea; }
   bool pointerCaptured() const noexcept { return m_capturedArea != nullptr; }
+  // True when the last press on any surface was a key rather than a pointer button, so focus that
+  // code moves shows its indicator only to keyboard users (like CSS :focus-visible).
+  static bool keyboardModality() noexcept { return s_keyboardModality; }
+  // WaylandSeat reports every press here before the application sees it, whichever path the
+  // application then routes it through. Modifier keys alone do not count as keyboard navigation.
+  static void noteKeyPress(std::uint32_t sym);
+  static void notePointerPress();
 
 private:
+  static inline bool s_keyboardModality = false;
+  static inline std::vector<InputDispatcher*> s_instances;
+
+  // Updates the modality and tells every dispatcher's focused area, whose focus indicator depends on it.
+  static void setKeyboardModality(bool keyboard);
+
   InputArea* findInputAreaAt(float x, float y);
   bool isAttachedToScene(const InputArea* area) const;
   void pruneDetachedAreas();
@@ -111,4 +130,5 @@ private:
   float m_lastPointerY = 0.0F;
   bool m_hasPointerPosition = false;
   bool m_cancelingPointerCapture = false;
+  std::shared_ptr<void> m_lifetime = std::make_shared<int>(0);
 };

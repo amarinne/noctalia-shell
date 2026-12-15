@@ -51,6 +51,7 @@ public:
   void create() override;
   void onOpen(std::string_view context) override;
   void onClose() override;
+  bool isContextActive(std::string_view context) const override { return m_openContext == context; }
   void onIconThemeChanged() override;
 
   void clearUsage();
@@ -66,7 +67,7 @@ public:
   float preferredHeight() const override;
   LayerShellKeyboard keyboardMode() const override { return LayerShellKeyboard::Exclusive; }
   InputArea* initialFocusArea() const override;
-  bool handleGlobalKey(std::uint32_t sym, std::uint32_t modifiers, bool pressed, bool preedit) override;
+  bool handleGlobalKey(std::uint32_t sym, std::uint32_t modifiers, bool pressed, bool preedit, bool repeat) override;
   PanelPlacement panelPlacement() const noexcept override;
   bool ignorePointerEvent() const override;
 
@@ -102,6 +103,7 @@ private:
   void activateAt(std::size_t index);
   void activateSelected();
   bool handleKeyEvent(std::uint32_t sym, std::uint32_t modifiers);
+  bool cycleCategories(int direction);
   void applyEmptyState();
   void bindDetailResult();
   bool shouldUseDetailPresentation() const;
@@ -172,6 +174,7 @@ private:
   std::unique_ptr<LauncherSectionsAdapter> m_launcherSectionsAdapter;
 
   std::string m_query;
+  std::string m_openContext;
   std::string m_resultProviderId;
   std::string m_scopedProviderId;
   std::string m_scopedPlaceholder;
@@ -186,6 +189,8 @@ private:
   bool m_categoryFilterRebuildPending = false;
   bool m_applyDefaultViewPending = false;
   bool m_syncingLauncherNavigation = false;
+  // Temporary reveal when Simple layout has shell.launcher.categories disabled.
+  bool m_forceCategoryFilterVisible = false;
   std::size_t m_selectedIndex = 0;
   std::size_t m_activeCategorySlotIndex = 0;
   bool m_browserMode = false;

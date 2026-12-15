@@ -59,11 +59,17 @@ namespace {
       .preferred_scale = preferredFractionalScale,
   };
 
-  std::uint32_t scaledExtent(std::uint32_t logical, float scale) noexcept {
+  constexpr std::uint32_t kFractionalScaleDenominator = 120U;
+
+  std::uint32_t scaledExtentForNumerator(std::uint32_t logical, std::uint32_t numerator) noexcept {
     if (logical == 0) {
       return 0;
     }
-    return std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::lround(static_cast<float>(logical) * scale)));
+    const auto safeNumerator = static_cast<std::uint64_t>(std::max(kFractionalScaleDenominator, numerator));
+    const std::uint64_t pixels =
+        (static_cast<std::uint64_t>(logical) * safeNumerator + (kFractionalScaleDenominator - 1U))
+        / kFractionalScaleDenominator;
+    return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(pixels, 1U, std::numeric_limits<std::uint32_t>::max()));
   }
 
   std::vector<Surface*>& pendingRenderQueue() {
@@ -307,7 +313,12 @@ namespace {
 
 } // namespace
 
-Surface::Surface(WaylandConnection& connection) : m_connection(connection) {}
+Surface::Surface(WaylandConnection& connection) : m_connection(connection) {
+  m_renderTarget.setBeforePresent([this](std::uint32_t bufferWidth, std::uint32_t bufferHeight) {
+    applyViewportSource(bufferWidth, bufferHeight);
+  });
+  m_renderTarget.setPresentFailed([this] { clearViewportSource(); });
+}
 
 Surface::~Surface() {
   cancelQueuedFrameWork();
@@ -321,17 +332,21 @@ bool Surface::isRunning() const noexcept { return m_running; }
 
 void Surface::setDebugName(std::string name) { m_debugName = std::move(name); }
 
-float Surface::effectiveBufferScale() const noexcept {
+std::uint32_t Surface::effectiveScaleNumerator() const noexcept {
+  const auto integerNumerator = static_cast<std::uint32_t>(std::max(1, m_bufferScale)) * kFractionalScaleDenominator;
   if (m_fractionalScale != nullptr && m_viewport != nullptr) {
     if (m_preferredScaleNumerator > 0) {
-      return std::max(1.0F, static_cast<float>(m_preferredScaleNumerator) / 120.0F);
+      return std::max(kFractionalScaleDenominator, m_preferredScaleNumerator);
     }
     if (m_configuredScaleNumerator > 0) {
-      return std::max(1.0F, static_cast<float>(m_configuredScaleNumerator) / 120.0F);
+      return std::max(kFractionalScaleDenominator, m_configuredScaleNumerator);
     }
-    return static_cast<float>(std::max(1, m_bufferScale));
   }
-  return static_cast<float>(std::max(1, m_bufferScale));
+  return integerNumerator;
+}
+
+float Surface::effectiveBufferScale() const noexcept {
+  return static_cast<float>(effectiveScaleNumerator()) / static_cast<float>(kFractionalScaleDenominator);
 }
 
 void Surface::setConfiguredScaleNumerator(std::uint32_t numerator) noexcept {
@@ -352,7 +367,6 @@ void Surface::updateOutputScale(std::int32_t bufferScale, std::uint32_t configur
   const float previousScale = effectiveBufferScale();
   m_bufferScale = nextBufferScale;
   m_configuredScaleNumerator = nextConfiguredScaleNumerator;
-  m_preferredScaleNumerator = 0;
   m_renderTarget.setContentScale(effectiveBufferScale());
 
   if (m_configured && std::abs(effectiveBufferScale() - previousScale) > 0.0001F) {
@@ -361,11 +375,11 @@ void Surface::updateOutputScale(std::int32_t bufferScale, std::uint32_t configur
 }
 
 std::uint32_t Surface::bufferWidthFor(std::uint32_t logicalWidth) const noexcept {
-  return scaledExtent(logicalWidth, effectiveBufferScale());
+  return scaledExtentForNumerator(logicalWidth, effectiveScaleNumerator());
 }
 
 std::uint32_t Surface::bufferHeightFor(std::uint32_t logicalHeight) const noexcept {
-  return scaledExtent(logicalHeight, effectiveBufferScale());
+  return scaledExtentForNumerator(logicalHeight, effectiveScaleNumerator());
 }
 
 void Surface::handleFrameDone(void* data, wl_callback* callback, std::uint32_t callbackData) {
@@ -482,6 +496,8 @@ void Surface::setUpdateCallback(UpdateCallback callback) { m_updateCallback = st
 
 void Surface::setFrameTickCallback(FrameTickCallback callback) { m_frameTickCallback = std::move(callback); }
 
+void Surface::holdFirstFrameUntil(FirstFrameGate gate) { m_firstFrameGate = std::move(gate); }
+
 void Surface::setScaleChangedCallback(ScaleChangedCallback callback) { m_scaleChangedCallback = std::move(callback); }
 
 void Surface::setOutputChangedCallback(OutputChangedCallback callback) {
@@ -581,6 +597,53 @@ void Surface::applySurfaceScaleState() {
   }
 
   wl_surface_set_buffer_scale(m_surface, std::max(1, m_bufferScale));
+}
+
+void Surface::applyViewportSource(std::uint32_t bufferWidth, std::uint32_t bufferHeight) {
+  // The source rect must fit the buffer it is committed with, so the backend sets it right before the swap, sized
+  // from that swap's actual buffer; any earlier commit (popup resize, frame callback) would apply it to the old one.
+  constexpr auto kMaxFixedExtent = static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max() >> 8);
+  if (m_viewport == nullptr
+      || m_fractionalScale == nullptr
+      || m_width == 0
+      || m_height == 0
+      || bufferWidth == 0
+      || bufferHeight == 0
+      || bufferWidth > kMaxFixedExtent
+      || bufferHeight > kMaxFixedExtent) {
+    clearViewportSource();
+    return;
+  }
+  // Crop the ceiled buffer to the exact logical*scale extent so the compositor
+  // scales at a constant ratio across resizes instead of stretching the rounded buffer.
+  const double exactScale =
+      static_cast<double>(effectiveScaleNumerator()) / static_cast<double>(kFractionalScaleDenominator);
+  const auto maxSrcW = static_cast<double>(bufferWidth);
+  const auto maxSrcH = static_cast<double>(bufferHeight);
+  const wl_fixed_t srcW = std::clamp(
+      wl_fixed_from_double(std::min(static_cast<double>(m_width) * exactScale, maxSrcW)), wl_fixed_from_int(1),
+      wl_fixed_from_int(static_cast<int>(bufferWidth))
+  );
+  const wl_fixed_t srcH = std::clamp(
+      wl_fixed_from_double(std::min(static_cast<double>(m_height) * exactScale, maxSrcH)), wl_fixed_from_int(1),
+      wl_fixed_from_int(static_cast<int>(bufferHeight))
+  );
+  if (srcW == m_viewportSourceWidth && srcH == m_viewportSourceHeight) {
+    return;
+  }
+  m_viewportSourceWidth = srcW;
+  m_viewportSourceHeight = srcH;
+  wp_viewport_set_source(m_viewport, wl_fixed_from_int(0), wl_fixed_from_int(0), srcW, srcH);
+}
+
+void Surface::clearViewportSource() {
+  if (m_viewport == nullptr || (m_viewportSourceWidth == 0 && m_viewportSourceHeight == 0)) {
+    return;
+  }
+  m_viewportSourceWidth = 0;
+  m_viewportSourceHeight = 0;
+  const wl_fixed_t unset = wl_fixed_from_int(-1);
+  wp_viewport_set_source(m_viewport, unset, unset, unset, unset);
 }
 
 void Surface::resizeRenderTarget() {
@@ -694,8 +757,9 @@ std::vector<InputRect> Surface::tessellateRoundedRect(
   const float halfH = static_cast<float>(h) * 0.5F;
   const float maxRadius = std::min(halfW, halfH);
   const auto clampR = [maxRadius](float r) {
-    if (r < 0.0F)
+    if (r < 0.0F) {
       return 0.0F;
+    }
     return std::min(r, maxRadius);
   };
   const float tl = clampR(tlRadius);
@@ -709,11 +773,13 @@ std::vector<InputRect> Surface::tessellateRoundedRect(
   const int middleH = h - topBand - bottomBand;
 
   const auto inset = [](float r, float distFromCornerEdge) -> float {
-    if (r <= 0.0F)
+    if (r <= 0.0F) {
       return 0.0F;
+    }
     const float dy = r - distFromCornerEdge;
-    if (dy <= 0.0F)
+    if (dy <= 0.0F) {
       return 0.0F;
+    }
     const float ry = std::sqrt(std::max(0.0F, r * r - dy * dy));
     return r - ry;
   };
@@ -723,12 +789,13 @@ std::vector<InputRect> Surface::tessellateRoundedRect(
   // Top corner band: strips run from y..y+topBand, distFromTop grows downward.
   for (int row = 0; row < topBand; row += stripPx) {
     const int rowH = std::min(stripPx, topBand - row);
-    // Use the strip's bottom edge for the inset sample so the polygon stays inside the curve.
-    const auto sample = static_cast<float>(row + rowH);
-    const float leftInset = inset(tl, sample);
-    const float rightInset = inset(tr, sample);
-    const int rx = x + static_cast<int>(std::ceil(leftInset));
-    const int rw = w - static_cast<int>(std::ceil(leftInset)) - static_cast<int>(std::ceil(rightInset));
+    // Sample the arc at the strip's center and round to the nearest pixel, so a pixel joins the region when the curve
+    // covers its center: the region then hugs the antialiased edge instead of overshooting or undershooting it.
+    const float sample = static_cast<float>(row) + (static_cast<float>(rowH) * 0.5F);
+    const auto leftInset = static_cast<int>(std::lround(inset(tl, sample)));
+    const auto rightInset = static_cast<int>(std::lround(inset(tr, sample)));
+    const int rx = x + leftInset;
+    const int rw = w - leftInset - rightInset;
     if (rw > 0) {
       out.push_back({rx, y + row, rw, rowH});
     }
@@ -743,12 +810,12 @@ std::vector<InputRect> Surface::tessellateRoundedRect(
   for (int row = 0; row < bottomBand; row += stripPx) {
     const int rowFromTop = row;
     const int rowH = std::min(stripPx, bottomBand - rowFromTop);
-    // Sample at the strip's top edge (distance from bottom edge of the rect).
-    const auto sample = static_cast<float>(bottomBand - rowFromTop);
-    const float leftInset = inset(bl, sample);
-    const float rightInset = inset(br, sample);
-    const int rx = x + static_cast<int>(std::ceil(leftInset));
-    const int rw = w - static_cast<int>(std::ceil(leftInset)) - static_cast<int>(std::ceil(rightInset));
+    // Same center sampling, measured from the rect's bottom edge.
+    const float sample = static_cast<float>(bottomBand - rowFromTop) - (static_cast<float>(rowH) * 0.5F);
+    const auto leftInset = static_cast<int>(std::lround(inset(bl, sample)));
+    const auto rightInset = static_cast<int>(std::lround(inset(br, sample)));
+    const int rx = x + leftInset;
+    const int rw = w - leftInset - rightInset;
     if (rw > 0) {
       out.push_back({rx, middleY + middleH + rowFromTop, rw, rowH});
     }
@@ -1119,18 +1186,6 @@ void Surface::discardPendingFrameCallback() {
   m_frameCallback = nullptr;
 }
 
-void Surface::recoverStalledFrameLoop(std::chrono::milliseconds stallAfter) {
-  if (m_frameCallback == nullptr || !m_running || !m_configured) {
-    return;
-  }
-  const bool workPending = m_updateRequested || m_layoutRequested || m_redrawRequested || m_frameTickPending;
-  if (!workPending || std::chrono::steady_clock::now() - m_frameCallbackRequestedAt < stallAfter) {
-    return;
-  }
-  discardPendingFrameCallback();
-  kickFrameLoop();
-}
-
 void Surface::requestUpdateOnly() {
   recordSurfaceProfileEvent(*this, SurfaceProfileEvent::RequestUpdateOnly);
   m_updateRequested = true;
@@ -1188,6 +1243,15 @@ void Surface::render() {
   if (m_surface == nullptr || m_renderContext == nullptr || !m_renderTarget.isReady()) {
     return;
   }
+  if (m_firstFrameGate && !m_firstFrameGate()) {
+    return;
+  }
+  m_firstFrameGate = nullptr;
+  if (!m_firstFrameRendered && holdFirstFrameForPendingContent()) {
+    return;
+  }
+  m_firstFrameRendered = true;
+  m_pendingContentTimer.stop();
 
   requestFrame();
   traceSurfaceEvent(*this, "render-begin");
@@ -1206,6 +1270,47 @@ void Surface::render() {
   m_redrawRequested = false;
 }
 
+namespace {
+
+  // Long enough for icon and avatar decodes to land, short enough that a slow or stuck decode never delays mapping
+  // noticeably.
+  constexpr auto kPendingContentHold = std::chrono::milliseconds(50);
+  constexpr auto kPendingContentPoll = std::chrono::milliseconds(4);
+
+  bool subtreeHasPendingContent(const Node* node) {
+    if (node == nullptr || !node->visible()) {
+      return false;
+    }
+    if (node->hasPendingContent()) {
+      return true;
+    }
+    return std::ranges::any_of(node->children(), [](const auto& child) {
+      return subtreeHasPendingContent(child.get());
+    });
+  }
+
+} // namespace
+
+bool Surface::holdFirstFrameForPendingContent() {
+  if (!m_holdFirstFrameForPendingContent
+      || (!subtreeHasPendingContent(m_sceneRoot) && !subtreeHasPendingContent(m_overlayNode))) {
+    return false;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  if (!m_pendingContentDeadline.has_value()) {
+    m_pendingContentDeadline = now + kPendingContentHold;
+  }
+  if (now >= *m_pendingContentDeadline) {
+    return false;
+  }
+  // A held frame stays pending until the next requestRedraw(); poll until the decodes land or the deadline passes.
+  if (!m_pendingContentTimer.active()) {
+    m_pendingContentTimer.startRepeating(kPendingContentPoll, [this] { requestRedraw(); });
+  }
+  return true;
+}
+
 void Surface::requestFrame() {
   if (m_frameCallback != nullptr) {
     m_frameCallbackShouldTick = m_frameCallbackShouldTick || m_nextFrameCallbackShouldTick;
@@ -1218,7 +1323,6 @@ void Surface::requestFrame() {
   m_nextFrameCallbackShouldTick = false;
 
   m_frameCallback = wl_surface_frame(m_surface);
-  m_frameCallbackRequestedAt = std::chrono::steady_clock::now();
   if (m_frameCallback != nullptr) {
     wl_callback_add_listener(m_frameCallback, &kFrameListener, this);
   }
@@ -1239,10 +1343,13 @@ void Surface::destroySurface() {
     wp_fractional_scale_v1_destroy(m_fractionalScale);
     m_fractionalScale = nullptr;
   }
+  m_preferredScaleNumerator = 0;
 
   if (m_viewport != nullptr) {
     wp_viewport_destroy(m_viewport);
     m_viewport = nullptr;
+    m_viewportSourceWidth = 0;
+    m_viewportSourceHeight = 0;
   }
 
   if (m_surface != nullptr) {

@@ -57,8 +57,7 @@ namespace {
     };
   }
 
-  constexpr float kShadowAlpha = 0.6F;
-  constexpr float kShadowOffset = 1.5F;
+  constexpr float kShadowAlpha = 0.3F;
   constexpr float kHourHandReach = 0.54F;
   constexpr float kMinuteHandReach = 0.90F;
   constexpr float kSecondHandReach = 0.84F;
@@ -80,6 +79,7 @@ namespace {
 #ifdef _WIN32
       localtime_s(&localTime, &timestamp);
 #else
+      ::tzset();
       localtime_r(&timestamp, &localTime);
 #endif
       return {
@@ -277,6 +277,10 @@ void DesktopClockWidget::create() {
   syncSecondHandVisibility();
   applyShadow();
   syncAnalogColors();
+  m_paletteConn = paletteChanged().connect([this] {
+    syncAnalogColors();
+    requestRedraw();
+  });
   updateAnalogHands();
 }
 
@@ -347,6 +351,12 @@ void DesktopClockWidget::syncAnalogColors() {
   applyHandColor(m_hourPivot, handColor);
   applyHandColor(m_minutePivot, handColor);
   applyHandColor(m_secondPivot, secondColor);
+
+  if (m_hub != nullptr) {
+    RoundedRectStyle hubStyle = m_hub->style();
+    hubStyle.fill = handColor;
+    m_hub->setStyle(hubStyle);
+  }
 
   if (m_ticksRoot != nullptr && m_showCircle) {
     layoutAnalogTicks(*m_ticksRoot, metrics, handColor);
@@ -425,7 +435,10 @@ void DesktopClockWidget::layoutDigital(Renderer& renderer) {
     m_digitalRoot->setSize(m_label->width(), m_label->height());
   }
   if (root() != nullptr && m_digitalRoot != nullptr) {
-    root()->setSize(m_digitalRoot->width(), m_digitalRoot->height());
+    // Include the shadow offset so a tight widget box fits the shadow instead of clipping it.
+    const float shadowPadX = m_shadow ? ::Style::textShadowOffsetX : 0.0F;
+    const float shadowPadY = m_shadow ? ::Style::textShadowOffsetY : 0.0F;
+    root()->setSize(m_digitalRoot->width() + shadowPadX, m_digitalRoot->height() + shadowPadY);
   }
 }
 
@@ -517,7 +530,7 @@ bool DesktopClockWidget::applySetting(
       m_shadow = *v;
       applyShadow();
       syncAnalogColors();
-      requestRedraw();
+      requestLayout();
       return true;
     }
     return false;
@@ -622,7 +635,7 @@ void DesktopClockWidget::updateStableDigitalWidth(Renderer& renderer, const std:
     // Re-arm layout only when the change surfaces outside layout (a non-digit field like the
     // date/AM-PM rolling over on the Update tick). During layout() the new width already
     // apply in this same pass, and its two box-fit passes (base then fitted scale) each measure a
-    // different width — re-arming here would loop forever. The nested update() inside doLayout opens
+    // different width; re-arming here would loop forever. The nested update() inside doLayout opens
     // an Update phase scope, so guard on isLayingOut() rather than the phase.
     if (!isLayingOut()) {
       requestLayout();
@@ -657,8 +670,9 @@ void DesktopClockWidget::applyShadow() {
     return;
   }
   if (m_shadow) {
-    const float offset = kShadowOffset * contentScale();
-    m_label->setShadow(colorSpecFromRole(ColorRole::Shadow, kShadowAlpha), offset, offset);
+    m_label->setShadow(
+        colorSpecFromRole(ColorRole::Shadow, kShadowAlpha), ::Style::textShadowOffsetX, ::Style::textShadowOffsetY
+    );
   } else {
     m_label->clearShadow();
   }

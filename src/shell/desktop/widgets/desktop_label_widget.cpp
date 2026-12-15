@@ -13,8 +13,7 @@
 namespace {
 
   constexpr float kBaseMaxWidth = 320.0F;
-  constexpr float kShadowAlpha = 0.6F;
-  constexpr float kShadowOffset = 1.5F;
+  constexpr float kShadowAlpha = 0.3F;
 
   float titleFontSize(float contentScale) { return Style::fontSizeBody * 1.5F * contentScale; }
   float descriptionFontSize(float contentScale) { return Style::fontSizeBody * contentScale; }
@@ -27,7 +26,6 @@ DesktopLabelWidget::DesktopLabelWidget(Options options)
 
 void DesktopLabelWidget::create() {
   auto rootNode = ui::node({});
-  rootNode->setClipChildren(true);
 
   auto titleLabel = ui::label({
       .out = &m_titleLabel,
@@ -109,6 +107,7 @@ bool DesktopLabelWidget::applySetting(
     if (const auto* v = std::get_if<bool>(&value)) {
       m_shadow = *v;
       applyShadow();
+      requestLayout();
       return true;
     }
     return false;
@@ -154,7 +153,10 @@ void DesktopLabelWidget::doLayout(Renderer& renderer) {
   }
 
   m_titleLabel->setPosition(0.0F, 0.0F);
-  root()->setSize(width, height);
+  // Include the shadow offset so a tight widget box fits the shadow instead of clipping it.
+  const float shadowPadX = m_shadow ? Style::textShadowOffsetX : 0.0F;
+  const float shadowPadY = m_shadow ? Style::textShadowOffsetY : 0.0F;
+  root()->setSize(width + shadowPadX, height + shadowPadY);
   applyLabelColors();
   applyShadow();
 }
@@ -171,15 +173,14 @@ void DesktopLabelWidget::applyLabelColors() {
 }
 
 void DesktopLabelWidget::applyShadow() {
-  const float offset = kShadowOffset * contentScale();
   const ColorSpec shadowColor = colorSpecFromRole(ColorRole::Shadow, kShadowAlpha * m_opacity);
 
-  auto applyTo = [this, offset, shadowColor](Label* label) {
+  auto applyTo = [this, shadowColor](Label* label) {
     if (label == nullptr) {
       return;
     }
     if (m_shadow) {
-      label->setShadow(shadowColor, offset, offset);
+      label->setShadow(shadowColor, Style::textShadowOffsetX, Style::textShadowOffsetY);
     } else {
       label->clearShadow();
     }

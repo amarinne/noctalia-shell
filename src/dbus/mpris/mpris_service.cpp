@@ -679,6 +679,9 @@ void MprisService::applyPositionSample(const std::string& busName, int64_t rawPo
   m_pendingPositionCandidateUs.erase(busName);
   m_pendingPositionCandidateMatches.erase(busName);
   m_pendingPositionCandidateAt.erase(busName);
+  if (m_positionSampleCallback) {
+    m_positionSampleCallback();
+  }
 }
 
 MprisPlayerInfo MprisService::projectedPlayerInfo(const MprisPlayerInfo& player) const {
@@ -1024,14 +1027,6 @@ bool MprisService::seek(const std::string& busName, int64_t offsetUs) {
   }
 }
 
-bool MprisService::seekActive(int64_t offsetUs) {
-  const auto active = chooseActivePlayer();
-  if (!active.has_value()) {
-    return false;
-  }
-  return seek(*active, offsetUs);
-}
-
 bool MprisService::setPosition(const std::string& busName, int64_t positionUs) {
   const auto it = m_players.find(busName);
   if (it == m_players.end() || !it->second.canSeek) {
@@ -1352,9 +1347,11 @@ void MprisService::setChangeCallback(std::function<void()> callback) {
   }
 }
 
-std::optional<std::string> MprisService::pinnedPlayerPreference() const { return m_pinnedPlayerPreference; }
+void MprisService::setPositionSampleCallback(std::function<void()> callback) {
+  m_positionSampleCallback = std::move(callback);
+}
 
-const std::vector<std::string>& MprisService::preferredPlayers() const noexcept { return m_preferredPlayers; }
+std::optional<std::string> MprisService::pinnedPlayerPreference() const { return m_pinnedPlayerPreference; }
 
 const std::vector<std::string>& MprisService::blacklist() const noexcept { return m_blacklist; }
 
@@ -2253,6 +2250,8 @@ void MprisService::applyPlayerSnapshot(
     syncSignals(previousActive);
     if ((significantChanged || clearedPinnedPlayerPreference) && m_changeCallback) {
       m_changeCallback();
+    } else if (m_positionSampleCallback) {
+      m_positionSampleCallback();
     }
   }
 }

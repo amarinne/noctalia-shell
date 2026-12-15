@@ -4,6 +4,7 @@
 #include "ipc/ipc_service.h"
 #include "shell/bar/bar.h"
 #include "shell/desktop/desktop_widget_layout.h"
+#include "shell/desktop/desktop_widget_settings_registry.h"
 #include "shell/desktop/desktop_widgets_controller.h"
 #include "shell/desktop/editor/desktop_widgets_editor.h"
 #include "shell/desktop/editor/desktop_widgets_editor_types.h"
@@ -41,7 +42,10 @@ namespace {
 
   void normalizeLockscreenWidgetSettings(DesktopWidgetState& widget) {
     if (widget.type == "login_box") {
-      lockscreen_login_box::applyAllDefaultSettings(widget.settings);
+      lockscreen_login_box::applyDefaultSettings(widget.settings, desktop_settings::DesktopWidgetSettingsScope::Widget);
+      lockscreen_login_box::applyDefaultSettings(
+          widget.settings, desktop_settings::DesktopWidgetSettingsScope::Background
+      );
       return;
     }
     clampOpacitySetting(widget, "background_opacity", 0.8);
@@ -309,11 +313,17 @@ bool LockscreenWidgetsController::onPointerEvent(const PointerEvent& event) {
   return false;
 }
 
-void LockscreenWidgetsController::onKeyboardEvent(const KeyboardEvent& event) {
-  if (!isEditing() || m_editor == nullptr) {
-    return;
+void LockscreenWidgetsController::onKeyboardModifiers(std::uint32_t modifiers) {
+  if (isEditing() && m_editor != nullptr) {
+    m_editor->onKeyboardModifiers(modifiers);
   }
-  m_editor->onKeyboardEvent(event);
+}
+
+bool LockscreenWidgetsController::onKeyboardEvent(const KeyboardEvent& event) {
+  if (!isEditing() || m_editor == nullptr) {
+    return false;
+  }
+  return m_editor->onKeyboardEvent(event);
 }
 
 void LockscreenWidgetsController::loadSnapshotFromConfig() {
@@ -419,7 +429,10 @@ void LockscreenWidgetsController::normalizeSnapshot() {
   std::unordered_set<std::string> seenIds;
   for (auto& widget : m_snapshot.widgets) {
     if (lockscreen_login_box::isLoginBoxWidget(widget)) {
-      lockscreen_login_box::applyAllDefaultSettings(widget.settings);
+      lockscreen_login_box::applyDefaultSettings(widget.settings, desktop_settings::DesktopWidgetSettingsScope::Widget);
+      lockscreen_login_box::applyDefaultSettings(
+          widget.settings, desktop_settings::DesktopWidgetSettingsScope::Background
+      );
       seenIds.insert(widget.id);
       continue;
     }

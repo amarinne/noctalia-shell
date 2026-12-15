@@ -218,6 +218,15 @@ void TooltipManager::forceDestroy() {
   destroyPopup();
 }
 
+void TooltipManager::forceDestroyForParent(zwlr_layer_surface_v1* parentLayerSurface) {
+  if (parentLayerSurface == nullptr) {
+    return;
+  }
+  if (m_activeLayerParent == parentLayerSurface || m_pendingLayerParent == parentLayerSurface) {
+    forceDestroy();
+  }
+}
+
 void TooltipManager::shutdown() {
   forceDestroy();
   m_suppressedBarTooltipPanels.clear();
@@ -694,7 +703,8 @@ void TooltipManager::buildScene(const TooltipContent& content, float w, float h,
   m_sceneRoot->addChild(
       ui::box({
           .fill = colorSpecFromRole(ColorRole::Surface),
-          .radius = Style::scaledRadiusMd(),
+          .styleRadius = Style::radiusMd,
+          .styleRadiusScale = 1.0F,
           .width = w,
           .height = h,
           .configure = [](Box& box) { box.setBorder(colorSpecFromRole(ColorRole::OutlineVariant), kBorder); },

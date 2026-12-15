@@ -135,28 +135,39 @@ namespace {
   }
 
   std::string_view extensionForImageMimeType(std::string_view mimeType) {
-    if (mimeType == "image/png")
+    if (mimeType == "image/png") {
       return ".png";
-    if (mimeType == "image/jpeg" || mimeType == "image/jpg")
+    }
+    if (mimeType == "image/jpeg" || mimeType == "image/jpg") {
       return ".jpg";
-    if (mimeType == "image/webp")
+    }
+    if (mimeType == "image/webp") {
       return ".webp";
-    if (mimeType == "image/jxl")
+    }
+    if (mimeType == "image/jxl") {
       return ".jxl";
-    if (mimeType == "image/gif")
+    }
+    if (mimeType == "image/gif") {
       return ".gif";
-    if (mimeType == "image/bmp")
+    }
+    if (mimeType == "image/bmp") {
       return ".bmp";
-    if (mimeType == "image/tiff")
+    }
+    if (mimeType == "image/tiff") {
       return ".tiff";
-    if (mimeType == "image/svg+xml")
+    }
+    if (mimeType == "image/svg+xml") {
       return ".svg";
-    if (mimeType == "image/avif")
+    }
+    if (mimeType == "image/avif") {
       return ".avif";
-    if (mimeType == "image/heic")
+    }
+    if (mimeType == "image/heic") {
       return ".heic";
-    if (mimeType == "image/heif")
+    }
+    if (mimeType == "image/heif") {
       return ".heif";
+    }
     return ".img";
   }
 
@@ -751,6 +762,53 @@ std::optional<std::string> ClipboardService::imageDataUri(std::size_t index) {
   return source;
 }
 
+ClipboardService::ImageThumbnailLookup ClipboardService::imageThumbnail(std::size_t index, int targetPx) {
+  if (index >= m_history.size() || targetPx <= 0) {
+    return {};
+  }
+  const ClipboardEntry& entry = m_history[index];
+  if (!entry.isImage()
+      || entry.dataMimeType == "image/svg+xml"
+      || !m_dataKey.has_value()
+      || !isValidStorageId(entry.storageId)) {
+    return {};
+  }
+  if (const auto* thumbnail = m_thumbnailer.find(entry.storageId, targetPx); thumbnail != nullptr) {
+    return {.thumbnail = thumbnail, .supported = true};
+  }
+  if (m_thumbnailer.queued(entry.storageId, targetPx)) {
+    return {.supported = true};
+  }
+  if (m_thumbnailer.failed(entry.storageId, targetPx)) {
+    return {};
+  }
+  const std::filesystem::path payloadPath = payloadPathForId(entry.storageId);
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(payloadPath, ec)) {
+    return {};
+  }
+  auto key = security::SecureKey::fromBytes(m_dataKey->bytes());
+  if (!key.has_value()) {
+    return {};
+  }
+  m_thumbnailer.request({
+      .storageId = entry.storageId,
+      .payloadPath = payloadPath,
+      .maxBytes = maxEntryBytesFor(entry.dataMimeType),
+      .targetPx = targetPx,
+      .key = std::make_shared<const security::SecureKey>(std::move(*key)),
+      .context = security::EncryptionContext{
+          .purpose = std::string(kPayloadPurpose),
+          .objectId = entry.storageId,
+      },
+  });
+  return {.supported = true};
+}
+
+void ClipboardService::setThumbnailReadyCallback(std::function<void()> callback) {
+  m_thumbnailer.setReadyCallback(std::move(callback));
+}
+
 std::optional<std::string> ClipboardService::exportEntryForExternalTool(std::size_t index) {
   namespace fs = std::filesystem;
 
@@ -814,6 +872,7 @@ void ClipboardService::evictAllPayloads() {
   for (std::size_t i = 0; i < m_history.size(); ++i) {
     evictEntryPayload(i);
   }
+  m_thumbnailer.clear();
 }
 
 std::optional<std::string> ClipboardService::clipboardText() { return m_selectionText; }
@@ -851,7 +910,7 @@ std::size_t ClipboardService::maxEntryBytesFor(std::string_view mimeType) {
 
 // Only one flavour of the selection is ever read, and every advertised type is
 // served from that same buffer, so the offer must not claim types the payload
-// cannot actually satisfy — text aliases are the one safe widening.
+// cannot actually satisfy; text aliases are the one safe widening.
 std::vector<std::string> ClipboardService::mimeTypesForPayload(const std::string& dataMimeType) {
   std::vector<std::string> mimeTypes;
   mimeTypes.push_back(dataMimeType);
@@ -953,6 +1012,42 @@ bool ClipboardService::removeHistoryEntry(std::size_t index) {
   persistHistory();
   notifyChanged();
   return true;
+}
+
+ClipboardFingerprint ClipboardFingerprint::of(const std::vector<std::uint8_t>& data) {
+  const std::string_view bytes(reinterpret_cast<const char*>(data.data()), data.size());
+  return {.byteSize = data.size(), .hash = std::hash<std::string_view>{}(bytes)};
+}
+
+bool ClipboardService::forgetData(const ClipboardFingerprint& fingerprint) {
+  if (fingerprint.byteSize == 0) {
+    return false;
+  }
+  const auto matches = [&fingerprint](const std::vector<std::uint8_t>& data) {
+    return data.size() == fingerprint.byteSize && ClipboardFingerprint::of(data) == fingerprint;
+  };
+  bool removed = false;
+  for (std::size_t i = m_history.size(); i-- > 0;) {
+    ClipboardEntry& entry = m_history[i];
+    if (entry.pinned || entry.byteSize != fingerprint.byteSize || !loadEntryPayload(entry) || !matches(entry.data)) {
+      continue;
+    }
+    removed |= removeHistoryEntry(i);
+  }
+
+  if (m_selectionBackup.has_value() && m_selectionBackup->data != nullptr && matches(*m_selectionBackup->data)) {
+    m_selectionBackup.reset();
+    removed = true;
+  }
+
+  const bool offered = std::ranges::any_of(m_outgoingSources, [&matches](const OutgoingSource& source) {
+    return source.data != nullptr && matches(*source.data);
+  });
+  if (offered && m_device != nullptr && m_ops != nullptr) {
+    m_ops->deviceSetSelection(m_device, nullptr);
+    removed = true;
+  }
+  return removed;
 }
 
 void ClipboardService::clearUnpinnedHistory() {
@@ -2156,16 +2251,18 @@ std::string ClipboardService::buildTextPreview(const std::vector<std::uint8_t>& 
   while (i < limit) {
     const auto b = static_cast<uint8_t>(data[i]);
     std::size_t seqLen = 1;
-    if ((b & 0x80) == 0)
+    if ((b & 0x80) == 0) {
       seqLen = 1;
-    else if ((b & 0xE0) == 0xC0)
+    } else if ((b & 0xE0) == 0xC0) {
       seqLen = 2;
-    else if ((b & 0xF0) == 0xE0)
+    } else if ((b & 0xF0) == 0xE0) {
       seqLen = 3;
-    else if ((b & 0xF8) == 0xF0)
+    } else if ((b & 0xF8) == 0xF0) {
       seqLen = 4;
-    if (i + seqLen > limit)
+    }
+    if (i + seqLen > limit) {
       break;
+    }
     safeSize = i + seqLen;
     i += seqLen;
   }

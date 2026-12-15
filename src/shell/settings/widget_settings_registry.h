@@ -45,7 +45,6 @@ namespace settings {
   struct WidgetPickerEntry {
     std::string value; // for Plugin entries this is the entry id "author/plugin:entry"
     std::string label;
-    std::string description;
     std::string icon;
     WidgetReferenceKind kind = WidgetReferenceKind::Unknown;
   };
@@ -114,8 +113,9 @@ namespace settings {
     std::string literalDescription; // when non-empty, used verbatim instead of tr(descriptionKey)
     bool literalLabels = false;     // when true, option.labelKey holds a literal label (not an i18n key)
     // Section this setting renders under. Doubles as the i18n key suffix, resolved against
-    // settings.entities.widget.settings.groups.<group>. Shared across widgets: "widget", "presentation",
-    // "runtime". Anything meaningful to a single widget is prefixed with its type, e.g. "taskbar.grouping".
+    // settings.entities.widget.settings.groups.<group>. Shared across widgets: "widget", "content",
+    // "colors", "size-text", "capsule", "behavior", "actions". Anything meaningful to a single widget is
+    // prefixed with its type, e.g. "taskbar.grouping".
     std::string group = "widget";
     // Statically declared select options. A non-static option source appends
     // runtime options, with these values taking precedence on duplicates.
@@ -145,11 +145,8 @@ namespace settings {
 
   const std::vector<WidgetTypeSpec>& widgetTypeSpecs();
   bool isBuiltInWidgetType(std::string_view type);
-  // Whether `type` names a plugin [[widget]] entry ("author/plugin:entry").
-  bool isPluginWidgetType(std::string_view type);
   bool widgetTypeRequiresNamedConfig(std::string_view type);
   std::string widgetTypeForReference(const Config& cfg, std::string_view name);
-  std::string titleFromWidgetKey(std::string_view key);
   WidgetReferenceInfo widgetReferenceInfo(const Config& cfg, std::string_view name, bool includeManifestVersion = true);
   std::vector<WidgetPickerEntry> widgetPickerEntries(const Config& cfg);
   std::vector<WidgetSettingSpec>
@@ -190,9 +187,6 @@ namespace settings {
   findWidgetSettingSpec(std::string_view widgetType, std::string_view settingKey, const WidgetConfig* config);
   bool configOverrideValueMatchesWidgetSetting(
       const ConfigOverrideValue& overrideValue, const WidgetSettingValue& settingValue
-  );
-  bool widgetOverrideValueMatchesRegistryDefault(
-      std::string_view widgetType, std::string_view settingKey, const ConfigOverrideValue& overrideValue
   );
   bool widgetSettingOverrideIsEffective(
       std::string_view widgetName, std::string_view settingKey, const Config& withOverride,

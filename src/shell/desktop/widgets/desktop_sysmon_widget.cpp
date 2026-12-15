@@ -90,43 +90,59 @@ DesktopSysmonWidget::DesktopSysmonWidget(SystemMonitorService* monitor, Options 
       m_networkSpeedDecimalPlaces(options.networkSpeedDecimalPlaces), m_showLabel(options.showLabel),
       m_labelMinWidth(options.labelMinWidth), m_shadow(options.shadow) {
   if (m_monitor != nullptr) {
-    if (needsCpuTemp(m_stat))
+    if (needsCpuTemp(m_stat)) {
       m_monitor->retainCpuTemp();
-    if (needsGpuTemp(m_stat))
+    }
+    if (needsGpuTemp(m_stat)) {
       m_monitor->retainGpuTemp();
-    if (needsGpuUsage(m_stat))
+    }
+    if (needsGpuUsage(m_stat)) {
       m_monitor->retainGpuUsage();
-    if (needsGpuVram(m_stat))
+    }
+    if (needsGpuVram(m_stat)) {
       m_monitor->retainGpuVram();
-    if (m_stat2.has_value() && needsCpuTemp(*m_stat2))
+    }
+    if (m_stat2.has_value() && needsCpuTemp(*m_stat2)) {
       m_monitor->retainCpuTemp();
-    if (m_stat2.has_value() && needsGpuTemp(*m_stat2))
+    }
+    if (m_stat2.has_value() && needsGpuTemp(*m_stat2)) {
       m_monitor->retainGpuTemp();
-    if (m_stat2.has_value() && needsGpuUsage(*m_stat2))
+    }
+    if (m_stat2.has_value() && needsGpuUsage(*m_stat2)) {
       m_monitor->retainGpuUsage();
-    if (m_stat2.has_value() && needsGpuVram(*m_stat2))
+    }
+    if (m_stat2.has_value() && needsGpuVram(*m_stat2)) {
       m_monitor->retainGpuVram();
+    }
   }
 }
 
 DesktopSysmonWidget::~DesktopSysmonWidget() {
   if (m_monitor != nullptr) {
-    if (needsCpuTemp(m_stat))
+    if (needsCpuTemp(m_stat)) {
       m_monitor->releaseCpuTemp();
-    if (needsGpuTemp(m_stat))
+    }
+    if (needsGpuTemp(m_stat)) {
       m_monitor->releaseGpuTemp();
-    if (needsGpuUsage(m_stat))
+    }
+    if (needsGpuUsage(m_stat)) {
       m_monitor->releaseGpuUsage();
-    if (needsGpuVram(m_stat))
+    }
+    if (needsGpuVram(m_stat)) {
       m_monitor->releaseGpuVram();
-    if (m_stat2.has_value() && needsCpuTemp(*m_stat2))
+    }
+    if (m_stat2.has_value() && needsCpuTemp(*m_stat2)) {
       m_monitor->releaseCpuTemp();
-    if (m_stat2.has_value() && needsGpuTemp(*m_stat2))
+    }
+    if (m_stat2.has_value() && needsGpuTemp(*m_stat2)) {
       m_monitor->releaseGpuTemp();
-    if (m_stat2.has_value() && needsGpuUsage(*m_stat2))
+    }
+    if (m_stat2.has_value() && needsGpuUsage(*m_stat2)) {
       m_monitor->releaseGpuUsage();
-    if (m_stat2.has_value() && needsGpuVram(*m_stat2))
+    }
+    if (m_stat2.has_value() && needsGpuVram(*m_stat2)) {
       m_monitor->releaseGpuVram();
+    }
   }
 }
 
@@ -163,14 +179,14 @@ void DesktopSysmonWidget::create() {
   }
 
   if (m_showLabel) {
-    const ColorSpec shadow = colorSpecFromRole(ColorRole::Shadow, 0.5F);
+    const ColorSpec shadow = colorSpecFromRole(ColorRole::Shadow, 0.3F);
     auto label = ui::label({
         .out = &m_label,
         .fontWeight = FontWeight::Medium,
         .minWidth = m_labelMinWidth > 0.0F ? std::optional<float>{m_labelMinWidth} : std::nullopt,
     });
     if (m_shadow) {
-      label->setShadow(shadow, 0.0F, 1.0F);
+      label->setShadow(shadow, Style::textShadowOffsetX, Style::textShadowOffsetY);
     }
     rootNode->addChild(std::move(label));
 
@@ -180,7 +196,7 @@ void DesktopSysmonWidget::create() {
           .fontWeight = FontWeight::Medium,
       });
       if (m_shadow) {
-        label2->setShadow(shadow, 0.0F, 1.0F);
+        label2->setShadow(shadow, Style::textShadowOffsetX, Style::textShadowOffsetY);
       }
       rootNode->addChild(std::move(label2));
     }
@@ -330,21 +346,23 @@ bool DesktopSysmonWidget::applySetting(
   if (key == "shadow") {
     if (const auto* v = std::get_if<bool>(&value)) {
       m_shadow = *v;
-      const ColorSpec shadow = colorSpecFromRole(ColorRole::Shadow, 0.5F);
+      const ColorSpec shadow = colorSpecFromRole(ColorRole::Shadow, 0.3F);
       for (Glyph* glyph : {m_glyph, m_glyph2}) {
         if (glyph != nullptr) {
-          if (m_shadow)
-            glyph->setShadow(shadow, 0.0F, 1.0F);
-          else
+          if (m_shadow) {
+            glyph->setShadow(shadow, Style::textShadowOffsetX, Style::textShadowOffsetY);
+          } else {
             glyph->clearShadow();
+          }
         }
       }
       for (Label* label : {m_label, m_label2}) {
         if (label != nullptr) {
-          if (m_shadow)
-            label->setShadow(shadow, 0.0F, 1.0F);
-          else
+          if (m_shadow) {
+            label->setShadow(shadow, Style::textShadowOffsetX, Style::textShadowOffsetY);
+          } else {
             label->clearShadow();
+          }
         }
       }
       return true;
@@ -377,12 +395,12 @@ void DesktopSysmonWidget::doLayout(Renderer& renderer) {
 void DesktopSysmonWidget::layoutGaugeMode(Renderer& renderer) {
   const float scale = m_contentScale;
   const float gap = Style::spaceXs * scale;
-  const ColorSpec shadow = colorSpecFromRole(ColorRole::Shadow, 0.5F);
+  const ColorSpec shadow = colorSpecFromRole(ColorRole::Shadow, 0.3F);
   const bool stacked = m_gaugeLayout == DesktopSysmonGaugeLayout::Vertical;
 
   m_glyph->setGlyphSize(Style::baseGlyphSize * scale);
   if (m_shadow) {
-    m_glyph->setShadow(shadow, 0.0F, 1.0F);
+    m_glyph->setShadow(shadow, Style::textShadowOffsetX, Style::textShadowOffsetY);
   }
   m_glyph->measure(renderer);
   const float glyphH = m_glyph->height();
@@ -458,7 +476,7 @@ void DesktopSysmonWidget::layoutGraphMode(Renderer& renderer) {
   const float glyphSize = Style::baseGlyphSize * scale;
   const float groupGap = Style::spaceXs * scale;
   const float legendGap = Style::spaceMd * scale;
-  const ColorSpec shadow = colorSpecFromRole(ColorRole::Shadow, 0.5F);
+  const ColorSpec shadow = colorSpecFromRole(ColorRole::Shadow, 0.3F);
 
   m_graph->setColor(m_lineColor);
   if (m_stat2.has_value()) {
@@ -470,7 +488,7 @@ void DesktopSysmonWidget::layoutGraphMode(Renderer& renderer) {
     glyph->setGlyphSize(glyphSize);
     glyph->setColor(color);
     if (m_shadow) {
-      glyph->setShadow(shadow, 0.0F, 1.0F);
+      glyph->setShadow(shadow, Style::textShadowOffsetX, Style::textShadowOffsetY);
     }
     glyph->measure(renderer);
     width = glyph->width();
@@ -696,8 +714,9 @@ double DesktopSysmonWidget::normalizedFromStats(
       tempMin = std::min(tempMin, temp);
       tempMax = std::max(tempMax, temp);
       const double range = tempMax - tempMin;
-      if (range <= 0.0)
+      if (range <= 0.0) {
         return 0.5;
+      }
       return std::clamp((temp - tempMin) / range, 0.0, 1.0);
     }
     return 0.0;
@@ -715,8 +734,9 @@ double DesktopSysmonWidget::normalizedFromStats(
       tempMin = std::min(tempMin, temp);
       tempMax = std::max(tempMax, temp);
       const double range = tempMax - tempMin;
-      if (range <= 0.0)
+      if (range <= 0.0) {
         return 0.5;
+      }
       return std::clamp((temp - tempMin) / range, 0.0, 1.0);
     }
     return 0.0;

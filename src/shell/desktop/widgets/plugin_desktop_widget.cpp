@@ -142,14 +142,15 @@ void PluginDesktopWidget::onFrameTick(float deltaMs, Renderer& renderer) {
 PluginDesktopWidget::DispatchResult PluginDesktopWidget::dispatchIpc(
     std::string_view event, std::string_view payload, const scripting::ScriptSnapshot& snapshot
 ) {
-  (void)snapshot;
   if (m_runtime == nullptr) {
     return DispatchResult::MissingHost;
   }
   if (m_hasOnIpcKnown && !m_hasOnIpc) {
     return DispatchResult::MissingCallback;
   }
-  if (!m_runtime->enqueueCallStrings("onIpc", std::string(event), std::string(payload), makeScriptSnapshot())) {
+  auto ipcSnapshot = makeScriptSnapshot();
+  ipcSnapshot.focusedOutputName = snapshot.focusedOutputName;
+  if (!m_runtime->enqueueCallStrings("onIpc", std::string(event), std::string(payload), std::move(ipcSnapshot))) {
     return DispatchResult::Failed;
   }
   return DispatchResult::Handled;
@@ -178,6 +179,10 @@ void PluginDesktopWidget::handleScriptResult(const scripting::ScriptResult& resu
       requestFrameTick();
     }
   }
+  if (patch.visible.has_value() && *patch.visible != m_scriptVisible) {
+    m_scriptVisible = *patch.visible;
+    applyVisibility();
+  }
   if (patch.updateIntervalMs.has_value()) {
     m_updateIntervalMs = std::max(16, *patch.updateIntervalMs);
     startUpdateTimer();
@@ -187,6 +192,17 @@ void PluginDesktopWidget::handleScriptResult(const scripting::ScriptResult& resu
     m_treeDirty = true;
     requestLayout();
   }
+}
+
+void PluginDesktopWidget::applyVisibility() {
+  Node* node = presentationRoot();
+  if (node == nullptr) {
+    return;
+  }
+  // Hiding keeps the content laid out, so the widget keeps its place and size while hidden.
+  node->setOpacity(m_scriptVisible ? 1.0F : 0.0F);
+  node->setVisible(m_scriptVisible);
+  requestLayout();
 }
 
 scripting::ScriptSnapshot PluginDesktopWidget::makeScriptSnapshot() const {
@@ -242,6 +258,8 @@ void PluginDesktopWidget::reloadScript() {
   // them. The current tree stays visible until the new render() lands.
   m_wantsSecondTicks = false;
   m_needsFrameTick = false;
+  m_scriptVisible = true;
+  applyVisibility();
   m_updateIntervalMs = kDefaultUpdateIntervalMs;
   m_hasOnIpc = false;
   m_hasOnIpcKnown = false;

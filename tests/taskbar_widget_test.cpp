@@ -9,6 +9,12 @@
 
 class TaskbarWidgetTestAccess {
 public:
+  static std::string workspaceGroupLabel(
+      const Workspace& workspace, std::string_view displayKey, TaskbarLabelSource source, std::size_t index = 0
+  ) {
+    return TaskbarWidget::workspaceGroupLabel(workspace, index, displayKey, source);
+  }
+
   static std::pair<bool, bool>
   compare(std::uintptr_t previousHandle, std::uintptr_t nextHandle, std::string previousTitle, std::string nextTitle) {
     const TaskbarWidget::TaskModel previous{
@@ -43,6 +49,25 @@ public:
     const auto* current =
         TaskbarWidget::resolveTask(tasks, {.index = index, .generation = referenceGeneration}, currentGeneration);
     return current != nullptr ? std::optional<std::string>(current->title) : std::nullopt;
+  }
+
+  static bool iconPixelsChangeKeepsLayout(
+      const std::shared_ptr<const ToplevelIconPixels>& previousPixels,
+      const std::shared_ptr<const ToplevelIconPixels>& nextPixels
+  ) {
+    TaskbarWidget::TaskModel previous{
+        .handleKey = 11,
+        .title = "Game",
+        .icon = ResolvedIcon{.path = "/usr/share/icons/fallback.png"},
+        .iconPixels = previousPixels,
+    };
+    TaskbarWidget::TaskModel next{
+        .handleKey = 11,
+        .title = "Game",
+        .icon = ResolvedIcon{.path = "/usr/share/icons/fallback.png"},
+        .iconPixels = nextPixels,
+    };
+    return TaskbarWidget::compareModels(false, {previous}, {}, {next}, {}).layoutEqual;
   }
 
   static TaskbarWidget::TaskModel task(std::uintptr_t handleKey, std::string title) {
@@ -134,6 +159,42 @@ public:
 };
 
 int main() {
+  const Workspace namedWorkspace{.id = "42", .name = "10-project", .index = 10};
+  TEST_CHECK(
+      TaskbarWidgetTestAccess::workspaceGroupLabel(namedWorkspace, "10-project", TaskbarLabelSource::Id) == "10"
+  );
+  TEST_CHECK(
+      TaskbarWidgetTestAccess::workspaceGroupLabel(namedWorkspace, "10-project", TaskbarLabelSource::Name)
+      == "10-project"
+  );
+  TEST_CHECK(TaskbarWidgetTestAccess::workspaceGroupLabel(Workspace{.index = 6}, "6", TaskbarLabelSource::Name) == "6");
+  TEST_CHECK(
+      TaskbarWidgetTestAccess::workspaceGroupLabel(
+          Workspace{.id = "12", .name = "project"}, "project", TaskbarLabelSource::Id
+      )
+      == "12"
+  );
+  TEST_CHECK(TaskbarWidgetTestAccess::workspaceGroupLabel({}, "", TaskbarLabelSource::Id, 2) == "3");
+  TEST_CHECK(
+      TaskbarWidgetTestAccess::workspaceGroupLabel(Workspace{.name = "project"}, "", TaskbarLabelSource::Name)
+      == "project"
+  );
+
+  const Workspace kdeWorkspace{
+      .id = "42b3940c-7656-4c29-bf76-98f534b42472",
+      .name = "10-project",
+      .index = 3,
+  };
+  TEST_CHECK(TaskbarWidgetTestAccess::workspaceGroupLabel(kdeWorkspace, "", TaskbarLabelSource::Name) == "10-project");
+  TEST_CHECK(TaskbarWidgetTestAccess::workspaceGroupLabel(kdeWorkspace, "", TaskbarLabelSource::Id) == "3");
+  TEST_CHECK(
+      TaskbarWidgetTestAccess::workspaceGroupLabel(
+          Workspace{.id = "a2b3940c-7656-4c29-bf76-98f534b42472", .name = "project", .index = 3}, "",
+          TaskbarLabelSource::Name
+      )
+      == "project"
+  );
+
   // Title changes are patched into retained labels and tooltips, never treated as structural.
   TEST_CHECK(TaskbarWidgetTestAccess::compare(11, 11, "old", "new") == std::pair(true, true));
   TEST_CHECK(TaskbarWidgetTestAccess::compare(11, 11, "same", "same") == std::pair(true, false));
@@ -212,5 +273,32 @@ int main() {
   auto noPins = std::vector{TaskbarWidgetTestAccess::task(11, "running-window")};
   TaskbarWidgetTestAccess::dropUnpinned(noPins, false);
   TEST_CHECK(noPins.empty());
+
+  // Pixel-only icon arrival, replacement, and clearing must invalidate the retained tile even when
+  // the fallback icon path is unchanged.
+  auto pixelsV1 = std::make_shared<ToplevelIconPixels>(ToplevelIconPixels{
+      .rgba = {255, 0, 0, 255},
+      .width = 1,
+      .height = 1,
+      .serial = 1,
+  });
+  auto pixelsV1Copy = std::make_shared<ToplevelIconPixels>(ToplevelIconPixels{
+      .rgba = {255, 0, 0, 255},
+      .width = 1,
+      .height = 1,
+      .serial = 1,
+  });
+  auto pixelsV2 = std::make_shared<ToplevelIconPixels>(ToplevelIconPixels{
+      .rgba = {0, 255, 0, 255},
+      .width = 1,
+      .height = 1,
+      .serial = 2,
+  });
+  TEST_CHECK(!TaskbarWidgetTestAccess::iconPixelsChangeKeepsLayout(nullptr, pixelsV1));
+  TEST_CHECK(TaskbarWidgetTestAccess::iconPixelsChangeKeepsLayout(pixelsV1, pixelsV1));
+  TEST_CHECK(TaskbarWidgetTestAccess::iconPixelsChangeKeepsLayout(pixelsV1, pixelsV1Copy));
+  TEST_CHECK(!TaskbarWidgetTestAccess::iconPixelsChangeKeepsLayout(pixelsV1, pixelsV2));
+  TEST_CHECK(!TaskbarWidgetTestAccess::iconPixelsChangeKeepsLayout(pixelsV2, nullptr));
+  TEST_CHECK(TaskbarWidgetTestAccess::iconPixelsChangeKeepsLayout(nullptr, nullptr));
   return 0;
 }

@@ -1065,7 +1065,6 @@
         },
         "picker": {
           "empty": "No s'han trobat widgets",
-          "instance-description": "Widget amb nom del tipus «{type}»",
           "instance-toggle": "Widget amb nom",
           "placeholder": "Cerca ginys…"
         },
@@ -1079,9 +1078,6 @@
           "groups": {
             "actions": "Accions",
             "behavior": "Comportament",
-            "grouping": "Agrupació",
-            "presentation": "Presentació",
-            "runtime": "Execució",
             "taskbar": {
               "grouping": "Agrupació",
               "windows": "Finestres",

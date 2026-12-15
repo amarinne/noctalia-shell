@@ -78,6 +78,7 @@ install -Dm644 zsh-completion %{buildroot}%{zsh_completions_dir}/_noctalia
 %license LICENSE
 %doc README.md
 %{_bindir}/noctalia
+%{_libexecdir}/noctalia/
 %{_datadir}/noctalia/
 %{_datadir}/applications/*.desktop
 %{_datadir}/icons/hicolor/scalable/apps/*

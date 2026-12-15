@@ -2,6 +2,7 @@
 #include "application.h"
 #include "application_internal.h"
 #include "compositors/compositor_detect.h"
+#include "compositors/compositor_event_subscriptions.h"
 #include "compositors/umbriel/umbriel_audio_provider.h"
 #include "config/config_types.h"
 #include "core/deferred_call.h"
@@ -75,6 +76,7 @@
 #include "shell/wayland/compositor_globals.h"
 #include "shell/wayland/layer_shell.h"
 #include "shell/wayland/output_management_globals.h"
+#include "shell/wayland/output_power_globals.h"
 #include "shell/wayland/shell_globals.h"
 #include "system/brightness_service.h"
 #include "system/distro_info.h"
@@ -104,6 +106,9 @@ namespace {
   constexpr std::string_view kSecretServiceBusName = "org.freedesktop.secrets";
   constexpr auto kSecretServiceObjectPath = "/org/freedesktop/secrets";
   constexpr auto kSecretServiceInterface = "org.freedesktop.Secret.Service";
+  constexpr auto kTemplateHoldPoll = std::chrono::milliseconds(100);
+  // Bounds the hold so a stream of redirected transitions cannot starve template application.
+  constexpr auto kTemplateHoldLimit = std::chrono::seconds(10);
 
   void signal_handler(int signum) {
     if (signum == SIGTERM || signum == SIGINT) {
@@ -143,6 +148,39 @@ void Application::scheduleNotificationShellRefresh() {
       m_panelManager.refresh();
     }
   });
+}
+
+void Application::holdTemplatesForWallpaperChange() {
+  if (!m_wallpaper.changeInProgress()) {
+    return;
+  }
+  m_templateApplyService.setHeld(true);
+  if (m_templateHoldTimer.active()) {
+    return; // the cap counts from the first change of the hold
+  }
+  const auto deadline = std::chrono::steady_clock::now() + kTemplateHoldLimit;
+  m_templateHoldTimer.startRepeating(kTemplateHoldPoll, [this, deadline] {
+    if (m_wallpaper.changeInProgress() && std::chrono::steady_clock::now() < deadline) {
+      return;
+    }
+    m_templateHoldTimer.stop();
+    m_templateApplyService.setHeld(false);
+  });
+}
+
+void Application::syncLockScreenDoNotDisturb() {
+  const bool shouldEnable = m_lockScreen.isActive() && m_configService.config().lockscreen.dnd;
+  if (shouldEnable) {
+    if (!m_notificationManager.doNotDisturb()) {
+      m_lockScreenAutoDnd = true;
+      m_notificationManager.setDoNotDisturb(true);
+    }
+    return;
+  }
+  if (m_lockScreenAutoDnd) {
+    m_lockScreenAutoDnd = false;
+    m_notificationManager.setDoNotDisturb(false);
+  }
 }
 
 void Application::syncNotificationDaemon() {
@@ -545,22 +583,14 @@ void Application::initStyleThemeAndWayland() {
     motion.setSpeed(m_configService.config().shell.animation.speed);
     motion.setEnabled(m_configService.config().shell.animation.enabled);
   };
-  auto applyStyleConfig = [this, lastCornerRadiusScale = std::numeric_limits<float>::quiet_NaN()] mutable {
-    const float corner = m_configService.config().shell.cornerRadiusScale;
-    const bool cornerChanged =
-        std::isfinite(lastCornerRadiusScale) && std::abs(corner - lastCornerRadiusScale) > 1.0e-4F;
-    Style::setCornerRadiusScale(corner);
+  auto applyStyleConfig = [this] {
+    Style::setCornerRadiusScale(m_configService.config().shell.cornerRadiusScale);
     Style::setButtonBordersEnabled(m_configService.config().shell.buttonBorders);
     Style::setInputBordersEnabled(m_configService.config().shell.inputBorders);
     Style::setPopupBordersEnabled(m_configService.config().shell.popupBorders);
     Style::setPopupShadowsEnabled(m_configService.config().shell.popupShadows);
     Style::setCardBordersEnabled(m_configService.config().shell.cardBorders);
     Style::setCloseButtonsEnabled(m_configService.config().shell.showCloseButtons);
-    lastCornerRadiusScale = corner;
-    if (cornerChanged) {
-      m_notificationToast.requestLayout();
-      m_panelManager.requestLayout();
-    }
   };
   auto applyPasswordMaskStyle = [this] {
     const auto style = m_configService.config().shell.passwordMaskStyle == PasswordMaskStyle::RandomIcons
@@ -575,6 +605,16 @@ void Application::initStyleThemeAndWayland() {
   applyStyleConfig();
   applyPasswordMaskStyle();
   applyInputConfig();
+  m_cornerRadiusConn = Style::cornerRadiusChanged().connect([this] {
+    // Radius changes need a repaint everywhere; panels, bar, and desktop widgets also
+    // recompute derived geometry or custom-node radii during layout.
+    m_bar.refresh();
+    m_desktopWidgetsController.requestLayout();
+    m_notificationToast.requestLayout();
+    m_osdOverlay.requestLayout();
+    m_panelManager.requestLayout();
+    m_panelManager.refresh();
+  });
   m_httpClient.setOfflineMode(m_configService.config().shell.offlineMode);
   m_scriptApi.setConfigSnapshot(m_configService.configTable());
   m_configService.addReloadCallback(applyMotionConfig);
@@ -659,10 +699,15 @@ void Application::initStyleThemeAndWayland() {
           .x = out.logicalX,
           .y = out.logicalY,
           .scale = out.scale,
+          .pixelWidth = out.effectivePixelWidth(),
+          .pixelHeight = out.effectivePixelHeight(),
+          .scaleFactor = out.configuredScale(),
           .focused = out.output == focused,
       });
       wallpaperPaths.insert_or_assign(out.connectorName, m_configService.getWallpaperPath(out.connectorName));
     }
+    const auto* focusedInfo = m_compositorPlatform.findOutputByWl(focused);
+    m_scriptApi.setFocusedOutputName(focusedInfo != nullptr ? focusedInfo->connectorName : std::string{});
     m_scriptApi.setOutputs(std::move(infos));
     m_scriptApi.setWallpaperPaths(std::move(wallpaperPaths));
   };
@@ -710,6 +755,18 @@ void Application::initStyleThemeAndWayland() {
     m_pluginIdleWatches.unwatch(hostId, watchId);
   });
   m_scriptApi.setReleaseIdleWatchesHook([this](std::uint64_t hostId) { m_pluginIdleWatches.release(hostId); });
+  m_scriptApi.setCompositorSubscribeHook([this](
+                                             std::uint64_t hostId, int subscriptionId, std::vector<std::string> events,
+                                             scripting::ScriptApiContext::CompositorEventDelivery delivery
+                                         ) {
+    m_compositorPlatform.eventSubscriptions().subscribe(hostId, subscriptionId, std::move(events), std::move(delivery));
+  });
+  m_scriptApi.setCompositorUnsubscribeHook([this](std::uint64_t hostId, int subscriptionId) {
+    m_compositorPlatform.eventSubscriptions().unsubscribe(hostId, subscriptionId);
+  });
+  m_scriptApi.setReleaseCompositorSubscriptionsHook([this](std::uint64_t hostId) {
+    m_compositorPlatform.eventSubscriptions().release(hostId);
+  });
   m_scriptApi.setLayerCommandHook([this](
                                       scripting::PluginLayerCommand command, const std::string& entryId,
                                       const scripting::PluginLayerConfigPatch& patch
@@ -806,6 +863,7 @@ void Application::initStyleThemeAndWayland() {
   m_wayland.extension<BackgroundEffectGlobals>();
   m_wayland.extension<ClipboardGlobals>();
   m_wayland.extension<OutputManagementGlobals>();
+  m_wayland.extension<OutputPowerGlobals>();
   if (!m_wayland.connect()) {
     throw std::runtime_error("failed to connect to Wayland display");
   }
@@ -814,14 +872,15 @@ void Application::initStyleThemeAndWayland() {
     const auto& shellGlobals = m_wayland.extension<ShellGlobals>();
     kLog.info(
         "shell globals layer-shell={} ext-workspace={} kde-vd={} dwl-ipc={} session-lock={} gamma-control={} "
-        "output-management={}",
+        "output-management={} output-power={}",
         m_wayland.extension<LayerShell>().manager() != nullptr ? "yes" : "no",
         compositorGlobals.hasExtWorkspaceManager() ? "yes" : "no",
         compositorGlobals.hasKdeVirtualDesktopManager() ? "yes" : "no",
         compositorGlobals.hasDwlIpcManager() ? "yes" : "no",
         shellGlobals.sessionLockManager() != nullptr ? "yes" : "no",
         shellGlobals.gammaControlManager() != nullptr ? "yes" : "no",
-        m_wayland.extension<OutputManagementGlobals>().available() ? "yes" : "no"
+        m_wayland.extension<OutputManagementGlobals>().available() ? "yes" : "no",
+        m_wayland.extension<OutputPowerGlobals>().available() ? "yes" : "no"
     );
   }
   m_compositorPlatform.initialize();
@@ -855,8 +914,11 @@ void Application::initStyleThemeAndWayland() {
   KeybindMatcher::setMatcher(KeybindAction::Down, bindKeybind(KeybindAction::Down));
   KeybindMatcher::setMatcher(KeybindAction::TabNext, bindKeybind(KeybindAction::TabNext));
   KeybindMatcher::setMatcher(KeybindAction::TabPrevious, bindKeybind(KeybindAction::TabPrevious));
+  KeybindMatcher::setMatcher(KeybindAction::CategoryNext, bindKeybind(KeybindAction::CategoryNext));
+  KeybindMatcher::setMatcher(KeybindAction::CategoryPrevious, bindKeybind(KeybindAction::CategoryPrevious));
   KeybindMatcher::setMatcher(KeybindAction::Copy, bindKeybind(KeybindAction::Copy));
   KeybindMatcher::setMatcher(KeybindAction::Save, bindKeybind(KeybindAction::Save));
+  KeybindMatcher::setMatcher(KeybindAction::SelectAll, bindKeybind(KeybindAction::SelectAll));
   KeybindMatcher::setMatcher(KeybindAction::Delete, bindKeybind(KeybindAction::Delete));
 
   Input::setValidateKeyMatcher([this](std::uint32_t sym, std::uint32_t modifiers) {
@@ -876,10 +938,10 @@ void Application::reconcileOutputSurfaces() {
   m_bar.onOutputChange();
   m_dock.onOutputChange();
   m_desktopWidgetsController.onOutputChange();
+  m_lockScreen.onOutputChange();
   m_lockscreenWidgetsController.onOutputChange();
   m_screenCorners.onOutputChange();
   m_hotCorners.onOutputChange();
-  m_lockScreen.onOutputChange();
   m_idleGraceOverlay.onOutputChange();
   m_idleInhibitor.onOutputChange();
   m_overviewLauncherCapture.onOutputChange();
@@ -916,11 +978,15 @@ void Application::initWaylandCallbacks() {
     // Clear alerts for the workspace the user just switched to. Limit to the
     // focused output so activity on one monitor doesn't dismiss alerts on
     // another; fall back to all outputs when no focused output is known.
-    if (wl_output* output = m_compositorPlatform.preferredInteractiveOutput(); output != nullptr) {
+    wl_output* const output = m_compositorPlatform.preferredInteractiveOutput();
+    if (output != nullptr) {
       m_compositorPlatform.clearActiveWorkspaceAlerts(output);
     } else {
       m_compositorPlatform.clearActiveWorkspaceAlerts();
     }
+    // Workspace switches follow focus moves across outputs; reuse the lookup for scripts.
+    const auto* focusedInfo = m_compositorPlatform.findOutputByWl(output);
+    m_scriptApi.setFocusedOutputName(focusedInfo != nullptr ? focusedInfo->connectorName : std::string{});
     m_bar.onWorkspaceChanged();
     m_dock.onWorkspaceChanged();
     m_bar.refresh();
@@ -1007,8 +1073,11 @@ void Application::initWaylandCallbacks() {
 void Application::initAuxServicesAndHooks() {
   auto shouldRefreshControlCenter = [this] { return m_panelManager.isOpenPanel("control-center"); };
 
-  m_hookManager.setCommandRunner([this](const std::string& command) { return runShellCommand(command); });
-  m_hookManager.setBlockingCommandRunner([this](const std::string& command) {
+  m_hookManager.setCommandRunner([this](const std::string& command, const std::vector<process::EnvOverride>& env) {
+    return runShellCommand(command, env);
+  });
+  // Blocking hooks (logout/reboot/shutdown) never carry env vars.
+  m_hookManager.setBlockingCommandRunner([this](const std::string& command, const std::vector<process::EnvOverride>&) {
     return runShellCommandBlocking(command);
   });
   m_hookManager.reload(m_configService.config().hooks);
@@ -1033,6 +1102,44 @@ void Application::initAuxServicesAndHooks() {
       m_osdOverlay.show(nightLightOsdContent(m_gammaService));
     }
   });
+  const auto syncScriptApiNightLight = [this] {
+    m_scriptApi.setNightLightState({
+        .enabled = m_gammaService.enabled(),
+        .force = m_gammaService.forceEnabled(),
+        .active = m_gammaService.active(),
+        .transitioning = m_gammaService.transitioning(),
+        .phase = m_gammaService.nightPhase() ? "night" : "day",
+        .currentTemperature = m_gammaService.currentKelvin(),
+        .targetTemperature = m_gammaService.targetKelvin(),
+        .dayTemperature = m_gammaService.dayTemperature(),
+        .nightTemperature = m_gammaService.nightTemperature(),
+        .temperatureOverride = m_gammaService.temperatureOverride().value_or(-1),
+    });
+  };
+  m_gammaService.setStateSnapshotCallback(syncScriptApiNightLight);
+  syncScriptApiNightLight();
+  m_scriptApi.setNightLightCommandHook([this](scripting::ScriptNightLightCommand command, bool value) {
+    switch (command) {
+    case scripting::ScriptNightLightCommand::SetEnabled:
+      m_gammaService.setEnabled(value);
+      break;
+    case scripting::ScriptNightLightCommand::Toggle:
+      m_gammaService.toggleEnabled();
+      break;
+    case scripting::ScriptNightLightCommand::SetForce:
+      m_gammaService.setForceEnabled(value);
+      break;
+    case scripting::ScriptNightLightCommand::ToggleForce:
+      m_gammaService.toggleForceEnabled();
+      break;
+    }
+  });
+  m_scriptApi.setNightLightTemperatureHook([this](std::uint64_t hostId, std::optional<int> kelvin) {
+    m_gammaService.setTemperatureOverride(kelvin, hostId);
+  });
+  m_scriptApi.setReleaseNightLightTemperatureHook([this](std::uint64_t hostId) {
+    m_gammaService.releaseTemperatureOverride(hostId);
+  });
   m_configService.addReloadCallback([this] {
     m_gammaService.reload(m_configService.config().nightlight, m_configService.config().location);
   });
@@ -1040,6 +1147,7 @@ void Application::initAuxServicesAndHooks() {
   // Register all wallpaper consumers in the single-callback slot.
   m_configService.setWallpaperChangeCallback([this] {
     const auto wallpaperChanges = m_wallpaper.onStateChange();
+    holdTemplatesForWallpaperChange();
     if (m_syncScriptApiOutputs) {
       m_syncScriptApiOutputs();
     }
@@ -1092,7 +1200,12 @@ void Application::initAuxServicesAndHooks() {
     m_backdrop.onThemeChanged();
     m_settingsWindow.onThemeChanged();
     scheduleGreeterAutoSync();
+    // Icons that follow the color scheme re-render once the palette settles, not on every fade frame.
+    if (!m_themeService.transitioning() && updateIconColorScheme()) {
+      refreshIconConsumers();
+    }
   });
+  updateIconColorScheme();
 
   if (const auto distro = DistroDetector::detect(); distro.has_value()) {
     const auto& label = !distro->prettyName.empty() ? distro->prettyName
@@ -1521,10 +1634,12 @@ void Application::initBrightnessAndPipewire() {
 
   try {
     m_brightnessService = std::make_unique<BrightnessService>(
-        m_systemBus.get(), m_compositorPlatform, m_configService.config().brightness
+        m_systemBus.get(), m_compositorPlatform, m_configService.config().brightness, m_configService.config().location
     );
     m_brightnessService->setChangeCallback([this, shouldRefreshControlCenter] {
-      m_brightnessOsd.onBrightnessChanged(*m_brightnessService);
+      if (!m_brightnessService->lastChangeWasScheduled()) {
+        m_brightnessOsd.onBrightnessChanged(*m_brightnessService);
+      }
       m_bar.refresh();
       if (shouldRefreshControlCenter()) {
         m_panelManager.refresh();
@@ -1532,10 +1647,14 @@ void Application::initBrightnessAndPipewire() {
     });
     m_configService.addReloadCallback(
         [this, shouldRefreshControlCenter] {
-          if (m_brightnessService == nullptr || !m_configService.lastChange().brightness) {
+          if (m_brightnessService == nullptr) {
             return;
           }
-          m_brightnessService->reload(m_configService.config().brightness);
+          // Reload brightness service when brightness config or location config changes
+          if (!m_configService.lastChange().brightness && !m_configService.lastChange().location) {
+            return;
+          }
+          m_brightnessService->reload(m_configService.config().brightness, m_configService.config().location);
           m_bar.refresh();
           if (shouldRefreshControlCenter()) {
             m_panelManager.refresh();
@@ -1615,20 +1734,22 @@ void Application::initBrightnessAndPipewire() {
         "sound"
     );
 
-    auto applySpectrumConfig = [this] {
-      if (m_pipewireSpectrum == nullptr) {
+    auto applyPipeWireConfig = [this] {
+      if (m_pipewireService == nullptr || m_pipewireSpectrum == nullptr) {
         return;
       }
-      m_pipewireSpectrum->setFrameRate(m_configService.config().audio.spectrumFrameRate);
+      const auto& audio = m_configService.config().audio;
+      m_pipewireService->setApplicationVolumeSinks(audio.applicationVolumeSinks);
+      m_pipewireSpectrum->setFrameRate(audio.spectrumFrameRate);
     };
-    applySpectrumConfig();
+    applyPipeWireConfig();
     m_configService.addReloadCallback(
-        [this, applySpectrumConfig] {
+        [this, applyPipeWireConfig] {
           if (m_configService.lastChange().audio) {
-            applySpectrumConfig();
+            applyPipeWireConfig();
           }
         },
-        "spectrum"
+        "pipewire"
     );
   } catch (const std::exception& e) {
     kLog.warn("pipewire disabled: {}", e.what());
@@ -1686,9 +1807,7 @@ void Application::initEarlySessionBusAndTray() {
         *m_trayService, m_configService.config(), m_configService.config().osd.kinds.keyboardLayout
     );
   });
-  m_trayService->setMenuToggleCallback([this](const std::string& itemId, float contentScale) {
-    m_trayMenu.toggleForItem(itemId, contentScale);
-  });
+  m_trayService->setMenuToggleCallback([this](const std::string& itemId) { m_trayMenu.toggleForItem(itemId); });
   startTrayService();
 }
 
@@ -1714,7 +1833,37 @@ void Application::initSessionBusServices() {
       };
       applyMprisConfig();
       m_configService.addReloadCallback(applyMprisConfig);
-      m_mprisService->setChangeCallback([this, shouldRefreshControlCenter] {
+      // Mirror the active player into the script API for noctalia.mediaPlayer(), like the calendar
+      // mirror below. The snapshot is stamped with the steady-clock time it was projected to, and the
+      // binding projects from there, so it is refreshed on every position sample as well.
+      auto pushMediaPlayer = [this] {
+        const auto player = m_mprisService != nullptr ? m_mprisService->activePlayer() : std::nullopt;
+        if (!player.has_value()) {
+          m_scriptApi.setMediaPlayer(nullptr);
+          return;
+        }
+        m_scriptApi.setMediaPlayer(
+            std::make_shared<const scripting::ScriptMediaPlayer>(scripting::ScriptMediaPlayer{
+                .busName = player->busName,
+                .identity = player->identity,
+                .desktopEntry = player->desktopEntry,
+                .status = player->playbackStatus,
+                .trackId = player->trackId,
+                .title = player->title,
+                .artists = player->artists,
+                .album = player->album,
+                .url = player->sourceUrl,
+                .artUrl = player->artUrl,
+                .positionMs = static_cast<double>(player->positionUs) / 1000.0,
+                .lengthMs = static_cast<double>(player->lengthUs) / 1000.0,
+                .rate = player->rate,
+                .sampledAt = std::chrono::steady_clock::now(),
+            })
+        );
+      };
+      m_mprisService->setPositionSampleCallback(pushMediaPlayer);
+      m_mprisService->setChangeCallback([this, shouldRefreshControlCenter, pushMediaPlayer] {
+        pushMediaPlayer();
         m_bar.refresh();
         m_desktopWidgetsController.requestUpdate();
         m_mediaOsd.onMprisChanged(*m_mprisService);
@@ -1730,6 +1879,7 @@ void Application::initSessionBusServices() {
     } catch (const std::exception& e) {
       kLog.warn("mpris disabled: {}", e.what());
       m_mprisService.reset();
+      m_scriptApi.setMediaPlayer(nullptr);
       m_lockScreen.setLoginBoxServices(&m_sessionActionRunner, nullptr, &m_weatherService, &m_httpClient);
       m_notificationManager.addInternal(
           "Noctalia", i18n::tr("notifications.internal.mpris-disabled"), e.what(), Urgency::Low
@@ -1813,10 +1963,16 @@ void Application::initSessionBusServices() {
       );
       m_gammaService.setResolvedCoordinates(location->latitude, location->longitude);
       m_themeService.setAutoCoordinates(location->latitude, location->longitude);
+      if (m_brightnessService != nullptr) {
+        m_brightnessService->setResolvedCoordinates(location->latitude, location->longitude);
+      }
     } else {
       m_weatherService.setLocation(std::nullopt, {}, {});
       m_gammaService.setResolvedCoordinates(std::nullopt, std::nullopt);
       m_themeService.setAutoCoordinates(std::nullopt, std::nullopt);
+      if (m_brightnessService != nullptr) {
+        m_brightnessService->setResolvedCoordinates(std::nullopt, std::nullopt);
+      }
     }
   };
   pushLocation();

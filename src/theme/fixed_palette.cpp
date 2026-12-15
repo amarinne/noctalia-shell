@@ -24,8 +24,9 @@ namespace noctalia::theme {
 
     ::Color tokenToColor(const TokenMap& tokens, std::string_view key) {
       auto it = tokens.find(std::string(key));
-      if (it == tokens.end())
+      if (it == tokens.end()) {
         return hex("#ff00ff");
+      }
       return rgbHex(it->second & 0x00FFFFFFU);
     }
 
@@ -61,34 +62,46 @@ namespace noctalia::theme {
     }
 
     const ::Color& ansiColorForKey(const TerminalAnsiColors& colors, std::string_view key) {
-      if (key == kTerminalBlackJsonKey)
+      if (key == kTerminalBlackJsonKey) {
         return colors.black;
-      if (key == kTerminalRedJsonKey)
+      }
+      if (key == kTerminalRedJsonKey) {
         return colors.red;
-      if (key == kTerminalGreenJsonKey)
+      }
+      if (key == kTerminalGreenJsonKey) {
         return colors.green;
-      if (key == kTerminalYellowJsonKey)
+      }
+      if (key == kTerminalYellowJsonKey) {
         return colors.yellow;
-      if (key == kTerminalBlueJsonKey)
+      }
+      if (key == kTerminalBlueJsonKey) {
         return colors.blue;
-      if (key == kTerminalMagentaJsonKey)
+      }
+      if (key == kTerminalMagentaJsonKey) {
         return colors.magenta;
-      if (key == kTerminalCyanJsonKey)
+      }
+      if (key == kTerminalCyanJsonKey) {
         return colors.cyan;
+      }
       return colors.white;
     }
 
     const ::Color& directColorForKey(const TerminalPalette& terminal, std::string_view key) {
-      if (key == kTerminalForegroundJsonKey)
+      if (key == kTerminalForegroundJsonKey) {
         return terminal.foreground;
-      if (key == kTerminalBackgroundJsonKey)
+      }
+      if (key == kTerminalBackgroundJsonKey) {
         return terminal.background;
-      if (key == kTerminalCursorJsonKey)
+      }
+      if (key == kTerminalCursorJsonKey) {
         return terminal.cursor;
-      if (key == kTerminalCursorTextJsonKey)
+      }
+      if (key == kTerminalCursorTextJsonKey) {
         return terminal.cursorText;
-      if (key == kTerminalSelectionFgJsonKey)
+      }
+      if (key == kTerminalSelectionFgJsonKey) {
         return terminal.selectionFg;
+      }
       return terminal.selectionBg;
     }
 
@@ -469,7 +482,6 @@ namespace noctalia::theme {
     const Color surfaceContainer = toUiColor(palette.surfaceContainer);
     const Color onSurfaceVariant = toUiColor(palette.onSurfaceVariant);
     const Color outlineVariant = toUiColor(palette.outlineVariant);
-    const Color shadow = toUiColor(palette.shadow);
     const Color hover = toUiColor(palette.hover);
     const Color onHover = toUiColor(palette.onHover);
 
@@ -592,7 +604,8 @@ namespace noctalia::theme {
     setToken(result, "surface_tint", primary);
     setToken(result, "outline", outline);
     setToken(result, "outline_variant", outlineVariant);
-    setToken(result, "shadow", shadow);
+    // Material defines shadow as tone 0 in both modes, like scrim.
+    setToken(result, "shadow", scrim);
     setToken(result, "hover", hover);
     setToken(result, "on_hover", onHover);
     setToken(result, "scrim", scrim);
@@ -626,7 +639,6 @@ namespace noctalia::theme {
         .surfaceContainer = tokenToColor(t, "surface_container"),
         .onSurfaceVariant = tokenToColor(t, "on_surface_variant"),
         .outlineVariant = tokenToColor(t, "outline_variant"),
-        .shadow = tokenToColor(t, "shadow"),
         .hover = tokenToColor(t, "hover"),
         .onHover = tokenToColor(t, "on_hover"),
     };
@@ -667,8 +679,8 @@ namespace noctalia::theme {
 
   void setGeneratedHoverTokens(GeneratedPalette& palette) {
     for (TokenMap* tokens : {&palette.dark, &palette.light}) {
-      (*tokens)["hover"] = tokens->at("tertiary");
-      (*tokens)["on_hover"] = tokens->at("on_tertiary");
+      (*tokens)["hover"] = tokens->at("tertiary_container");
+      (*tokens)["on_hover"] = tokens->at("on_tertiary_container");
     }
   }
 

@@ -70,7 +70,7 @@ The repo also includes `lefthook.yml`. Run `lefthook install` to install the pre
 Code must pass clang-tidy with warnings treated as errors. `just lint` checks the whole tree; while iterating, lint only the `.cpp` files you touched:
 
 ```sh
-clang-tidy -p build-debug --warnings-as-errors='*' <touched .cpp files...>
+just lint <touched .cpp files...>
 ```
 
 Headers are linted through the `.cpp` files that include them. Fix every finding before opening a pull request.
@@ -87,7 +87,14 @@ sdbus-c++ async reply handlers take the error as `std::optional<sdbus::Error>` b
 | Functions / Methods    | camelCase            | `createWidget()`     |
 | Variables / Parameters | camelCase            | `busName`            |
 | Private members        | m_camelCase          | `m_changeCallback`   |
-| Macros / Enum values   | SCREAMING_SNAKE_CASE | `MAX_SIZE`           |
+| Enumerators            | PascalCase           | `TextAlign::Center`  |
+| Macros                 | SCREAMING_SNAKE_CASE | `MAX_SIZE`           |
+
+clang-format inserts braces around every control statement body and clang-tidy enforces the naming table for enumerators and private members.
+
+Scoped enums (`enum class`) use an explicit `std::uint8_t` underlying type where it makes sense.
+
+Getters are the noun, without a `get` prefix: `width()`, `selected()`, `textureManager()`.
 
 D-Bus wire-protocol string literals, such as `player["bus_name"]`, stay snake_case because they are wire names, not C++ identifiers.
 
@@ -99,6 +106,20 @@ D-Bus wire-protocol string literals, such as `player["bus_name"]`, stay snake_ca
 - Library tests link `noctalia_ui_dep` (or `noctalia_ui_codecs_dep`) and `tests/test_identity.cpp`, which sets the shell's identity before `main()`. Tests of shell code link `noctalia_core_dep`, which includes `tests/test_shell_library.cpp`: it calls `configureSharedLibrary()` before `main()`, as the shell does.
 - Headers and sources are co-located; there is no separate `include/` tree.
 - Use `[[nodiscard]]` only where ignoring the result is likely a bug: a call with side effects that reports failure or hands back something the caller must own, consume or keep (a handle, token or id), and `&&` builders. Mark result and status types with `struct [[nodiscard]] Name` instead of each function that returns them. Getters and pure functions go without it.
+
+### Standalone UI library consumers
+
+A consumer copies `lib/` and runs `subdir('lib')` to obtain `noctalia_ui_dep`. The core does not configure or build the codec pack, probe its dependencies, or require `lib/render/codecs/` or `lib/third_party/`. Install an application-owned `ImageDecoder` when supplying your own image formats.
+
+To enable the bundled codec pack, set `noctalia_ui_build_codecs = true` before `subdir('lib')` and link `noctalia_ui_codecs_dep`. This also defines `noctalia_ui_codecs_lib`. `noctalia_ui_system_wuffs = true` selects system Wuffs headers when the codec pack is enabled. The Noctalia shell explicitly enables the pack; its existing image support and dependencies are unchanged.
+
+Applications with their own asset layout call `paths::setAssetRoots({.application = applicationAssets, .library = libraryAssets})` from `core/files/resource_paths.h` once at startup, before any asset lookup or workers. The application chooses its canonical environment/install paths and validates its own required files. The library validates both directories and requires regular `fonts/noctalia-tabler.ttf` and `fonts/tabler.json` files in the library root. The roots may be the same installed bundle or separate application and `lib/assets` directories. Relative roots are anchored to the working directory at configuration time. Invalid roots throw; explicit roots never enter discovery or require a translation catalog. Reconfiguration and configuration after the first lookup throw to preserve borrowed path references.
+
+Without explicit roots, the shell keeps its existing application-bundle discovery through its environment override, executable location and install directory, identified by `translations/en.json`. Library discovery checks the application bundle and build-tree `lib/assets` for both the font and metadata; missing library assets are an error.
+
+Plain single-line `Label` text with `TextEllipsize::Middle` uses a compact ellipsis run: remaining width stays outside the text instead of creating a gap next to the ellipsis. Pango still chooses grapheme boundaries and shapes the retained text. Start/end ellipsis, markup and multiline wrapping retain their existing layout.
+
+VirtualGridAdapter can optionally expose strictly increasing section starts beginning at item zero, a fixed header height and pooled noninteractive header nodes. Item indices remain contiguous and each section starts a new row; empty section lists retain the flat layout. VirtualGridLayout supplies the common row/index geometry for layout, hits, area selection, item bounds, keyboard verticalIndex and scroll restoration. Headers and unused cells in short rows are background. Decorations bind separately per visible section so selection artwork cannot cross headings. Signed firstVisibleOffset values retain a heading above the first file; aligned scrollToIndex accepts that signed offset. Minimal reveal includes the heading when it fits with the target row. Section header/decoration nodes are pooled for the viewport plus overscan, and adapter replacement retires them. Consumer-owned grouping, labels, identities and persistence stay outside the library.
 
 ### Comments
 
@@ -122,7 +143,9 @@ End-user documentation lives in [`docs/user/`](docs/user/) (MDX), with images un
 
 The documentation site is generated from these files by `tools/sync-docs.sh`, which copies `docs/user/**/*.mdx` into the docs site checkout and deletes pages that no longer exist here. Never edit the generated copies; the next sync overwrites them.
 
-The same script archives each `vX.Y.Z` release tag once, from the tag's own `docs/user/`, `docs/assets/`, and `docs/plugin-api.json`, under `/noctalia/<tag>/`, and writes the version list the site's switcher reads. It needs `jq` and a checkout with the release tags fetched. Archives are never rewritten afterwards; run it with `FORCE_SYNC=1` to rebuild them after changing the archiving itself.
+The same script archives each `vX.Y.Z` release tag, from the tag's own `docs/user/`, `docs/assets/`, and `docs/plugin-api.json`, under `/noctalia/<tag>/`, and writes the version list the site's switcher reads. It needs `jq` and a checkout with the release tags fetched. A release is archived once and not rewritten afterwards, unless its pages or plugin API metadata are missing from the docs site; run it with `FORCE_SYNC=1` to rebuild every archive after changing the archiving itself.
+
+New plugin API levels go into `docs/plugin-api.json` with `"noctaliaVersion": null`; do not fill in the version by hand. The sync stamps each null level with the first release tag whose ledger contains it, so tagging a release is enough.
 
 ### Vendored code
 
@@ -131,6 +154,28 @@ Do not patch vendored code under `third_party/` or `lib/third_party/` for Noctal
 ### Palette colors
 
 Fills, tints, and borders use a palette role: `surface_container_low` to `surface_container_highest` for raised backgrounds, the `*_container` roles for tinted fills, and `outline_variant` for borders. Do not blend a role with a hardcoded alpha (`colorSpecFromRole(ColorRole::Primary, 0.16F)`) to get a color the palette does not have; if no role fits, propose a new one. Alpha is for real transparency only: shadows, scrims, overlays, disabled content, and hover or pressed state layers, ideally through a named `Style` constant. `just role-alpha-check` (run in CI) counts role-plus-literal-alpha uses and fails when the count goes up; after removing some, run `just role-alpha-update` to lower the baseline.
+
+### State colors
+
+Interactive state uses three roles, each with one meaning:
+
+- `primary`: chosen, applied, or active. A selected tab, the applied wallpaper, the file picked in a dialog, a multi-selection, an enabled toggle.
+- `secondary`: where the keyboard is. A focused control, an arrow-key cursor, the highlighted result in a launcher-style list. Do not use `secondary` for other meanings in panels, dialogs, or applications.
+- `hover`: under the pointer. Never `primary` or `secondary`.
+
+When states overlap, focus beats chosen, and chosen beats hover. A solid `primary` or `secondary` fill only goes behind content drawn in the matching `on_` color, such as a button's label and glyph. Items that show icons, thumbnails, or other colored content use the container role instead, because a folder icon in the primary color would vanish on a `primary` fill. How a state is drawn depends on the kind of item:
+
+| Item                                                                           | Focus                                     | Chosen                                                   | Focus on a chosen item                   |
+| ------------------------------------------------------------------------------ | ----------------------------------------- | -------------------------------------------------------- | ---------------------------------------- |
+| Controls (buttons, tabs, inputs, selects, toggles, checkboxes)                 | `secondary` ring, `Style::focusRingWidth` | `primary` fill, `on_primary` content                     | `secondary` fill, `on_secondary` content |
+| Rows and tiles (file lists, launchers, menus, pickers, clipboard, stores)      | `secondary` ring, `Style::focusRingWidth` | `primary_container` fill, `on_primary_container` content | `secondary` ring over the chosen fill    |
+| Thumbnails and cards shown through their outline (wallpapers, window previews) | `secondary` border                        | `primary` border                                         | `secondary` border                       |
+
+`itemStateColors()` in `ui/palette.h` returns the fill and content colors for rows and tiles; draw focus on top with `focusRingColorSpec()`. `itemStateBorder()` returns the outline for thumbnails and cards.
+
+Whether an item is chosen or only focused depends on what a click does. When a click runs the item (launcher, clipboard, window switcher, menus), the highlight marks where Enter acts: it is focus, always shown, and since nothing else marks it, the row also gets a `secondary_container` fill with `on_secondary_container` content under its ring (`highlightedItemColors()`), unless it is chosen. When a click picks the item and another control acts on it (a file dialog's Open button, a picker's confirm), the highlight is a choice, drawn as chosen.
+
+Focus that code moves, such as a dialog focusing its first control on open, shows only after keyboard input: check `InputDispatcher::keyboardModality()`. Text inputs are the exception and show their ring on any focus.
 
 ## Testing
 
@@ -154,11 +199,45 @@ Write test checks with `TEST_CHECK` from `tests/test_check.h`, never `assert`. `
 
 Compare parsed floating-point values with an appropriate tolerance, not exact equality to a decimal literal. For double-precision fixtures near 1, use `std::abs(actual - expected) <= std::numeric_limits<double>::epsilon()`, as in the plugin manifest tests. This also accommodates excess precision on 32-bit x87 builds.
 
+## Releases and signing
+
+Release tags must be annotated OpenPGP-signed tags made by a maintainer listed in [MAINTAINERS.md](MAINTAINERS.md). The full primary fingerprint is the authority; a valid signing subkey bound to that primary key is accepted. A signed commit with a lightweight tag does not satisfy this requirement.
+
+After committing the release's `VERSION`, create and push its signed tag locally:
+
+```sh
+version=$(<VERSION)
+git tag -s "v$version" -m "Noctalia v$version"
+git verify-tag "v$version"
+git push origin "v$version"
+```
+
+The release workflow verifies the tag and its `VERSION` before starting the publication job. It reads the maintainer table, public keys, and verifier from the repository's default branch, independently of the tagged source. Merge signing-policy changes there before using them for a release. The archive is created from the verified commit, and publication checks that the remote tag object has not changed. The `gh release create --verify-tag` option only checks that the remote tag exists; the OpenPGP verification is a separate required job.
+
+Public keys live in `.github/release_keys/<lowercase-primary-fingerprint>.asc`, with exactly one armored public key for each row in `MAINTAINERS.md`. CI verifies their full primary fingerprints offline in an isolated keyring; it does not fetch keys from a keyserver, trust a GitHub badge, or use maintainers' private keys. Missing, invalid, expired, revoked, or unapproved tag signatures stop publication. The default branch and release workflow remain repository trust boundaries and should receive the same review as the maintainer policy.
+
+To add, rotate, or remove a signing key, update the maintainer table and corresponding public key files together. As required by `MAINTAINERS.md`, sign that change's commit with a key approved **before** the change, and have reviewers check that signature against the previous list. A newly added key cannot authorize its own addition. Current default-branch policy applies to release reruns too, so a removed key no longer authorizes publication of an older tag.
+
+Check the signing policy and a signed tag locally with GnuPG, Git, and Python 3 available:
+
+```sh
+python3 .github/workflows/scripts/verify_release_tag.py check-policy --policy .
+python3 .github/workflows/scripts/verify_release_tag.py verify \
+  --policy . --repository . --tag "v$(<VERSION)" \
+  --expected-commit "$(git rev-parse HEAD)"
+```
+
+The local `--policy` directory must be a checkout of the trusted policy, independently reviewed from the tag being checked. Verification uses a temporary keyring and leaves the maintainer's own keyring untouched.
+
+This workflow change enforces tag signatures only. It does not create OpenPGP signatures for the generated release archives; those artifacts remain subject to the signature requirements in `MAINTAINERS.md` and must not be described as maintainer-signed archives.
+
 ## Commit Messages
 
 Follow the Conventional Commits style used in the history: `type(scope): summary`, or `type: summary` when no scope helps. Use lowercase types such as `feat`, `fix`, `refactor`, `chore`, `test`, `i18n`, `ui`, or `config`, and a focused subsystem scope when useful, for example `refactor(bar): use widget option structs`. Keep the summary concise, imperative, and specific.
 
 Default to the summary line alone. Add a body only when it carries information a reader would otherwise miss: a non-obvious root cause, a constraint that forced the approach, a behavior change users will notice, or a `Fixes #N` reference. Do not restate the diff or list touched files.
+
+Commits are authored by the person who makes them, and that person is responsible for every line in them. Do not add credit trailers for tools (`Co-authored-by`, `Generated-by`, `Assisted-by`) or "Generated with" footers. Squash merges keep only the PR title and `Co-authored-by` lines, so CI checks those.
 
 ## Pull Request Template
 

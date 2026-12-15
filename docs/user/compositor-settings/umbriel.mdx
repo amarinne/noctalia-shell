@@ -41,6 +41,8 @@ saturation = 1.1
 
 Adjust these values to match your preferred appearance. The full list of options is available in Umbriel's [Appearance](/umbriel/appearance/) and [Animation](/umbriel/animation/) references.
 
+Keep `[animation.layers]` disabled, which is the default. Noctalia animates its own surfaces, and compositor layer animations running on top of them cause visual glitches.
+
 ## Window Rules
 
 Use a `window_rule` to configure Noctalia's settings window as floating with a predictable size. Umbriel combines matching rules in file order, so add this to your existing rules or to a dedicated included file:
@@ -110,6 +112,10 @@ Umbriel can launch Noctalia IPC commands directly from its `[keybinds]` table. A
 Noctalia tracks Umbriel's minimise state in the [taskbar](/noctalia/bar/widgets/taskbar/), [dock](/noctalia/dock/), window switcher, and launcher window results. Clicking a focused single-window taskbar or dock icon minimises it when Umbriel marks it as eligible. Clicking a minimised window restores and focuses it; multi-window icons continue cycling.
 
 Use an Umbriel build that includes both boolean fields `minimized` and `minimizable` in its window IPC snapshots. If those fields are missing or invalid, or the IPC connection is unavailable, minimise state and controls remain unavailable. Missing or invalid fields are reported in Noctalia's logs; update Umbriel when using an older build.
+
+## Window switcher pointer
+
+Selecting a window in the window switcher focuses it without moving the pointer. To move the pointer to the focused window, set `follows_focus = true` under `[input.cursor]` in Umbriel's config. See [Pointer and focus](/umbriel/pointer-and-focus/).
 
 ## Optional Type to Launch
 
